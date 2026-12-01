@@ -4,6 +4,7 @@ import 'dart:ui' show ImageFilter;
 import 'package:collection/collection.dart';
 import '../../../widgets/offline_aware_image.dart';
 import '../../../widgets/anime_marker_badge.dart';
+import '../../../widgets/separated_wrap.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -23,6 +24,7 @@ import '../../../../preference/detail_section_layout.dart';
 import '../../../../preference/user_preferences.dart';
 import '../../../../preference/preference_constants.dart';
 import '../upcoming_episode_badge.dart';
+import '../../../../util/date_format_util.dart';
 import '../../../../util/seerr_credits.dart';
 import '../../../../util/detail_playback_info.dart';
 import '../../../../util/detail_track_highlight.dart';
@@ -85,6 +87,7 @@ import '../../../../data/viewmodels/seerr_media_detail_view_model.dart';
 import '../../../../preference/seerr_preferences.dart';
 import '../../../widgets/overlay_sheet.dart';
 import '../../../widgets/seerr/seerr_collection_banner.dart';
+import '../../../widgets/seerr/seerr_image_urls.dart';
 import '../../../widgets/seerr/seerr_item_chips.dart';
 import '../../../widgets/seerr/seerr_request_dialog.dart';
 import '../../../widgets/seerr/seerr_item_status.dart';
@@ -272,6 +275,7 @@ class _ModernDetailContentState extends State<ModernDetailContent> {
   final FocusNode _episodesFirstFocusNode = FocusNode(debugLabel: 'episodesFirst');
   final FocusNode _episodesCurrentFocusNode = FocusNode(debugLabel: 'episodesCurrent');
   final FocusNode _overviewFocusNode = FocusNode(debugLabel: 'overview');
+  final FocusNode _booksFirstFocusNode = FocusNode(debugLabel: 'booksFirst');
   final FocusNode _personMoviesFirstFocusNode = FocusNode(debugLabel: 'personMoviesFirst');
   final FocusNode _personSeriesFirstFocusNode = FocusNode(debugLabel: 'personSeriesFirst');
   final FocusNode _personSeerrAppearancesFirstFocusNode = FocusNode(debugLabel: 'personSeerrAppearancesFirst');
@@ -303,6 +307,9 @@ class _ModernDetailContentState extends State<ModernDetailContent> {
   double _boxSetLastTriggerMaxExtent = -1;
   String? _seriesLogoTag;
   String? _seriesLogoId;
+
+  /// Built for the card's copy, which is replaced once the full item lands.
+  bool _builtForCardCopy = false;
   bool _showNavbarState = true;
   bool _audioExpanded = false;
   bool _subtitlesExpanded = false;
@@ -512,6 +519,7 @@ class _ModernDetailContentState extends State<ModernDetailContent> {
     _reviewsFirstFocusNode.onKeyEvent = leftToSidebarHandler;
     _seasonsFirstFocusNode.onKeyEvent = leftToSidebarHandler;
     _episodesFirstFocusNode.onKeyEvent = leftToSidebarHandler;
+    _booksFirstFocusNode.onKeyEvent = leftToSidebarHandler;
     _personMoviesFirstFocusNode.onKeyEvent = leftToSidebarHandler;
     _personSeriesFirstFocusNode.onKeyEvent = leftToSidebarHandler;
     _personSeerrAppearancesFirstFocusNode.onKeyEvent = leftToSidebarHandler;
@@ -547,6 +555,7 @@ class _ModernDetailContentState extends State<ModernDetailContent> {
     attachAutoScroll(_seasonsFirstFocusNode);
     attachAutoScroll(_episodesFirstFocusNode);
     attachAutoScroll(_episodesCurrentFocusNode);
+    attachAutoScroll(_booksFirstFocusNode);
 
     for (final cat in extraCategoriesOrder) {
       final node = FocusNode(debugLabel: 'modernFeatureFirst_$cat');
@@ -567,6 +576,7 @@ class _ModernDetailContentState extends State<ModernDetailContent> {
       return leftToSidebarHandler(node, event);
     };
 
+    _builtForCardCopy = _vm.isCardCopy;
     _vm.addListener(_onViewModelChanged);
     _scrollController.addListener(_onScroll);
     // With Expanded Tabs off the tabs start collapsed on every platform and are
@@ -708,6 +718,7 @@ class _ModernDetailContentState extends State<ModernDetailContent> {
     _episodesFirstFocusNode.dispose();
     _episodesCurrentFocusNode.dispose();
     _overviewFocusNode.dispose();
+    _booksFirstFocusNode.dispose();
     _personMoviesFirstFocusNode.dispose();
     _personSeriesFirstFocusNode.dispose();
     _personSeerrAppearancesFirstFocusNode.dispose();
@@ -735,7 +746,9 @@ class _ModernDetailContentState extends State<ModernDetailContent> {
 
   Future<void> _loadSeriesLogo() async {
     final item = _vm.item;
-    if (item == null) return;
+    // The full item's content asks for the series once it's here, if the
+    // item doesn't carry the logo tag already.
+    if (item == null || _builtForCardCopy) return;
     final seriesId = item.seriesId;
     if (seriesId == null || _seriesLogoId == seriesId) return;
 
@@ -761,8 +774,9 @@ class _ModernDetailContentState extends State<ModernDetailContent> {
     _tmdbStudiosItemId = item.id;
 
     final tmdbId = item.tmdbId;
+    final tmdbType = TmdbRepository.tmdbMediaTypeForItemType(item.type);
     final pluginAvailable = GetIt.instance<PluginSyncService>().pluginAvailable;
-    if (tmdbId == null || !pluginAvailable) {
+    if (tmdbType == null || tmdbId == null || !pluginAvailable) {
       if (_tmdbStudios.isNotEmpty && mounted) {
         setState(() => _tmdbStudios = const []);
       }
@@ -771,7 +785,7 @@ class _ModernDetailContentState extends State<ModernDetailContent> {
 
     final companies = await GetIt.instance<TmdbRepository>().getProductionCompanies(
       tmdbId: tmdbId,
-      type: item.type == 'Series' ? 'tv' : 'movie',
+      type: tmdbType,
     );
     if (!mounted || companies == null) return;
     setState(() => _tmdbStudios = companies);
@@ -901,6 +915,8 @@ class _ModernDetailContentState extends State<ModernDetailContent> {
                 _personSeriesFirstFocusNode.requestFocus();
               }
               break;
+            case 'books':
+              _booksFirstFocusNode.requestFocus();
             case 'other':
               _otherFirstFocusNode.requestFocus();
               break;
@@ -1084,6 +1100,11 @@ class _ModernDetailContentState extends State<ModernDetailContent> {
           if (showDetails) details,
           ...extraTabs,
           if (hasSimilar) similar,
+        ];
+      case 'BookSeries':
+        final booksList = _vm.seriesBooks;
+        return [
+          _ModernTab('books', l10n.books, (context, item) => _mediaGrid(context, booksList, firstFocusNode: _booksFirstFocusNode)),
         ];
       case 'MusicAlbum':
       case 'Playlist':
@@ -1347,8 +1368,6 @@ class _ModernDetailContentState extends State<ModernDetailContent> {
     // unplayed episode's seasonId so the cyan border always renders correctly.
     final nextUpSeasonId = _vm.nextUp?.seasonId ??
         _vm.seriesEpisodes.firstWhereOrNull((e) => !e.isPlayed)?.seasonId;
-    final showAvailabilityBadges =
-        widget.prefs.get(UserPreferences.showSeerrAvailabilityBadges);
     final seerrSeasonStatus = seerrItemSeasonStatus(_vm);
     // Set only for a series with no season to open, where the card offers to
     // request that season instead.
@@ -1384,9 +1403,8 @@ class _ModernDetailContentState extends State<ModernDetailContent> {
       );
 
       return SeasonCard(
-        seerrStatus: showAvailabilityBadges
-            ? seerrSeasonStatus[season.indexNumber]
-            : null,
+        posterBadgeItemId: seerrOnlyVm != null ? null : season.id,
+        seerrStatus: seerrSeasonStatus[season.indexNumber],
         badge: AnimeSeasonAudioBadge(
           seriesId: season.seriesId,
           seasonId: season.id,
@@ -1735,12 +1753,15 @@ class _ModernDetailContentState extends State<ModernDetailContent> {
 
   Widget _crewTab(BuildContext context, AggregatedItem item) {
     final l10n = AppLocalizations.of(context);
+    final isEpisode = item.type == 'Episode';
+    final fallbackDirector = isEpisode ? l10n.episodeDirector : l10n.director;
+    final fallbackWriter = isEpisode ? l10n.episodeWriter : l10n.writer;
     final Map<String, Map<String, dynamic>> merged = {};
     for (final d in _vm.directors) {
       final id = d['Id']?.toString() ?? d['Name']?.toString() ?? '';
       if (id.isEmpty) continue;
       final roleStr = d['Role']?.toString().trim();
-      final role = (roleStr != null && roleStr.isNotEmpty) ? roleStr : l10n.director;
+      final role = (roleStr != null && roleStr.isNotEmpty) ? roleStr : fallbackDirector;
       merged[id] = {
         ...d,
         'Roles': <String>{role},
@@ -1750,7 +1771,7 @@ class _ModernDetailContentState extends State<ModernDetailContent> {
       final id = w['Id']?.toString() ?? w['Name']?.toString() ?? '';
       if (id.isEmpty) continue;
       final roleStr = w['Role']?.toString().trim();
-      final role = (roleStr != null && roleStr.isNotEmpty) ? roleStr : l10n.writer;
+      final role = (roleStr != null && roleStr.isNotEmpty) ? roleStr : fallbackWriter;
       if (merged.containsKey(id)) {
         final roles = merged[id]!['Roles'] as Set<String>;
         roles.add(role);
@@ -2373,7 +2394,9 @@ class _ModernDetailContentState extends State<ModernDetailContent> {
                 return FocusableWrapper(
                   focusNode: index == 0 ? _studiosFirstFocusNode : null,
                   onSelect: name.isNotEmpty
-                      ? () => context.push(Destinations.studio(name))
+                      ? () => context.push(
+                          Destinations.studio(name, serverId: item.serverId),
+                        )
                       : null,
                   borderRadius: 12,
                   suppressFocusGlow: true,
@@ -2404,7 +2427,9 @@ class _ModernDetailContentState extends State<ModernDetailContent> {
                               fit: BoxFit.contain,
                               imageBuilder: (context, imageProvider) {
                                 return Container(
-                                  color: Colors.white,
+                                  color: imageUrl.contains('duotone,ffffff')
+                                      ? const Color(0xFF1A1A1A)
+                                      : Colors.white,
                                   padding: const EdgeInsets.symmetric(
                                     horizontal: 12,
                                     vertical: 8,
@@ -2576,7 +2601,7 @@ class _ModernDetailContentState extends State<ModernDetailContent> {
       if (pieces.similar)
         _seerrTabRow(
           l10n.similar,
-          state.similar,
+          pieces.similarItems,
           firstFocusNode: _seerrSimilarFocusNode,
           onNavigateUp: above(_seerrSimilarFocusNode),
           onNavigateDown: below(_seerrSimilarFocusNode),
@@ -3516,6 +3541,7 @@ class _ModernDetailContentState extends State<ModernDetailContent> {
             itemBuilder: (context, i) {
               final entry = items[i];
               return MediaCard(
+                posterBadgeItemId: entry.id,
                 title: entry.name,
                 titleColor: titleColor,
                 focusNode: i == 0 ? (focusNode ?? _gridFirstFocusNode) : null,
@@ -3634,6 +3660,7 @@ class _ModernDetailContentState extends State<ModernDetailContent> {
                         entry.id.startsWith('tmdb:') || entry.serverId == 'seerr';
                     final topRow = i < columns;
                     return MediaCard(
+                      posterBadgeItemId: isSeerrItem ? null : entry.id,
                       title: entry.name,
                       titleColor: titleColor,
                       imageUrl: _imageUrl(entry),
@@ -4126,6 +4153,9 @@ class _ModernDetailContentState extends State<ModernDetailContent> {
     AggregatedItem item,
     List<_ModernTab> tabs,
   ) {
+    final series = item.type == 'BookSeries' ? item : null;
+    item = _vm.seriesFeaturedBook ?? item;
+
     final textTheme = Theme.of(context).textTheme;
     final isEpisode = item.type == 'Episode';
     final isSeason = item.type == 'Season';
@@ -4297,9 +4327,13 @@ class _ModernDetailContentState extends State<ModernDetailContent> {
         ),
       );
 
-      final authorOrArtistName = isBookLayout
-          ? (_getAuthorName(item) ?? item.albumArtist)
-          : item.albumArtist;
+      final authorOrArtistName = series == null
+          ? isBookLayout
+              ? (_getAuthorName(item) ?? item.albumArtist)
+              : item.albumArtist
+          : item.name;
+
+      final itemName = series?.name ?? item.name;
 
       final playlistInfo = Column(
         crossAxisAlignment: CrossAxisAlignment.start,
@@ -4310,7 +4344,7 @@ class _ModernDetailContentState extends State<ModernDetailContent> {
               maxWidth: _landscape ? 600 : (MediaQuery.sizeOf(context).width - 40),
             ),
             child: MarqueeText(
-              text: item.name,
+              text: itemName,
               style: textTheme.displaySmall?.copyWith(
                 fontWeight: FontWeight.w700,
                 color: _titleColor,
@@ -4640,9 +4674,8 @@ class _ModernDetailContentState extends State<ModernDetailContent> {
         if (overview.isNotEmpty &&
             !hidesMediaDescription(
               itemType: item.type,
-              hideMediaDescription: widget.prefs.get(
-                UserPreferences.hideDetailsMediaDescription,
-              ),
+              prefs: widget.prefs,
+              isSeerr: _vm.isSeerrOnly,
             )) ...[
           if (!hideTitleAndLogo || tagline.isNotEmpty)
             const SizedBox(height: 8),
@@ -4711,6 +4744,8 @@ class _ModernDetailContentState extends State<ModernDetailContent> {
     final style = textTheme.bodyMedium?.copyWith(color: muted);
 
     final prefs = GetIt.instance<UserPreferences>();
+    final showFullDate = prefs.get(UserPreferences.detailShowFullDate);
+    final locale = Localizations.localeOf(context).toString();
     final hidden = detailMetadataLayout.hidden(prefs);
     final ordered = detailMetadataLayout.ordered(
       DetailMetadataItem.values,
@@ -4728,7 +4763,13 @@ class _ModernDetailContentState extends State<ModernDetailContent> {
       if (hidden.contains(entry.id)) continue;
       switch (entry) {
         case DetailMetadataItem.year:
-          addText(item.productionYear?.toString());
+          addText(
+            formatDetailReleaseDate(
+              item,
+              showFullDate: showFullDate,
+              locale: locale,
+            ),
+          );
         case DetailMetadataItem.parentalRating:
           addText(item.officialRating);
         case DetailMetadataItem.runtimeAndSeasons:
@@ -4808,18 +4849,11 @@ class _ModernDetailContentState extends State<ModernDetailContent> {
 
     if (pieces.isEmpty) return const SizedBox.shrink();
 
-    final separated = <Widget>[];
-    for (var i = 0; i < pieces.length; i++) {
-      if (i > 0) {
-        separated.add(Text('·', style: style));
-      }
-      separated.add(pieces[i]);
-    }
-    return Wrap(
-      crossAxisAlignment: WrapCrossAlignment.center,
+    return SeparatedWrap(
+      separator: Text('·', style: style),
       spacing: 8,
       runSpacing: 6,
-      children: separated,
+      children: pieces,
     );
   }
 
@@ -4948,8 +4982,14 @@ class _ModernDetailContentState extends State<ModernDetailContent> {
       final seasonAllWatched = _vm.episodes.every((e) => e.isPlayed);
       final seasonAllUnwatched = _vm.episodes.every((e) => !e.isPlayed && (e.playedPercentage == null || e.playedPercentage == 0));
       if (seasonAllWatched) {
-        episode = _vm.episodes[0];
-        customLabel = l10n.rewatchSeasonEpisode(item.indexNumber ?? 0, 1);
+        // The episode being rewatched, as Play resumes it, else the first.
+        episode =
+            latestRewatch(_vm.episodes.where(isEligibleNextEpisodeCandidate)) ??
+            _vm.episodes[0];
+        customLabel = l10n.rewatchSeasonEpisode(
+          episode.parentIndexNumber ?? item.indexNumber ?? 0,
+          episode.indexNumber ?? 1,
+        );
       } else if (!seasonAllUnwatched) {
         try {
           episode = _vm.episodes.firstWhere((e) => !e.isPlayed);
@@ -4969,7 +5009,11 @@ class _ModernDetailContentState extends State<ModernDetailContent> {
         try {
           episode = _vm.seriesEpisodes.firstWhere((e) => !e.isPlayed);
         } catch (_) {
-          episode = _vm.seriesEpisodes.first;
+          episode =
+              latestRewatch(
+                _vm.seriesEpisodes.where(isEligibleNextEpisodeCandidate),
+              ) ??
+              _vm.seriesEpisodes.first;
           final s = episode.parentIndexNumber ?? 1;
           final e = episode.indexNumber ?? 1;
           customLabel = l10n.rewatchSeasonEpisode(s, e);
@@ -4989,9 +5033,8 @@ class _ModernDetailContentState extends State<ModernDetailContent> {
     final progress = (episode.playedPercentage ?? 0) / 100.0;
     final hideOverview = hidesMediaDescription(
       itemType: episode.type,
-      hideMediaDescription: widget.prefs.get(
-        UserPreferences.hideDetailsMediaDescription,
-      ),
+      prefs: widget.prefs,
+      isSeerr: episode.serverId == 'seerr',
     );
     return UpNextCard(
       label: combinedLabel,
@@ -5197,7 +5240,7 @@ class _ModernDetailContentState extends State<ModernDetailContent> {
     }
     final posterPath = item.rawData['PosterPath'] as String?;
     if (posterPath != null && posterPath.isNotEmpty) {
-      return 'https://image.tmdb.org/t/p/w342$posterPath';
+      return seerrImageUrl(seerrPosterBase, posterPath);
     }
     final profilePath = item.rawData['ProfilePath'] as String?;
     if (profilePath != null && profilePath.isNotEmpty) {

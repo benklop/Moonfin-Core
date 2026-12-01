@@ -136,9 +136,19 @@ class _GameDetailScreenState extends State<GameDetailScreen> with RouteAware {
   @override
   void didPopNext() {
     super.didPopNext();
+    final wasCovered = _routeIsCovered;
     _routeIsCovered = false;
     _retroArtworkDataSource?.onRouteReentered();
     if (mounted) setState(() {});
+    if (wasCovered) {
+      // Gameplay ended. Put keyboard and pad focus on Play/Continue, the
+      // sensible place to land: the exit confirm button sat on it while the
+      // game ran, and an undirected pad press would otherwise activate
+      // wherever the focus wandered.
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted && !_routeIsCovered) _primaryActionFocusNode.requestFocus();
+      });
+    }
   }
 
   @override
@@ -1261,7 +1271,7 @@ class _HeroTitle extends StatelessWidget {
         ),
         SizedBox(height: large ? 8 : 4),
         Text(
-          _headlineTitle(game),
+          gameHeadlineTitle(game.title, game.fileName),
           style: TextStyle(
             color: Colors.white,
             fontSize: large ? 40 : 26,
@@ -1282,16 +1292,6 @@ class _HeroTitle extends StatelessWidget {
       ],
     );
   }
-}
-
-/// The title without trailing No-Intro tags such as "(USA)" or "(Rev 1)". The region
-/// still shows in the facts below.
-String _headlineTitle(GameDetail game) {
-  final title = gameDisplayTitle(game.title, game.fileName);
-  final stripped = title
-      .replaceFirst(RegExp(r'(\s*[(\[][^()\[\]]*[)\]])+$'), '')
-      .trim();
-  return stripped.isEmpty ? title : stripped;
 }
 
 /// A one-line "year · genre · players" summary from whatever metadata is present, or null

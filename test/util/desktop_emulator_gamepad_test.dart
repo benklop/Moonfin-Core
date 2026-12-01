@@ -85,8 +85,13 @@ void main() {
       expect(seen, [('START', true), ('SELECT', true)]);
     });
 
-    test('a button with nothing to map to is dropped', () async {
+    test('the guide button is forwarded as the menu key', () async {
       await send(_button(GamepadButton.home, pressed: true));
+      await send(_button(GamepadButton.home, pressed: false));
+      expect(seen, [('MENU', true), ('MENU', false)]);
+    });
+
+    test('a button with nothing to map to is dropped', () async {
       await send(_button(GamepadButton.touchpad, pressed: true));
       expect(seen, isEmpty);
     });

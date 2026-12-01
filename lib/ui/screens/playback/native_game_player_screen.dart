@@ -31,6 +31,7 @@ import '../../../util/native_controller_player_assignments.dart';
 import '../../../util/platform_detection.dart';
 import '../../../util/settings_save_retry.dart';
 import '../../../util/focus/gamepad/android_gamepad_channel.dart';
+import '../../../util/focus/gamepad/game_session_gate.dart';
 import '../../../util/focus/gamepad/gamepad_suppressor.dart';
 import '../../../util/system_ui.dart';
 import '../../navigation/destinations.dart';
@@ -249,12 +250,20 @@ class _NativeGamePlayerScreenState extends State<NativeGamePlayerScreen>
   int _controllerRefreshGeneration = 0;
   Future<void> _controllerAssignmentUpdate = Future<void>.value();
 
-  // Controller Start is deferred so it can double as the menu gesture: a quick
-  // press reaches the game on release, holding it opens the overlay.
-  static const _startHoldDuration = Duration(milliseconds: 1500);
-  Timer? _startHoldTimer;
+  // The pad's menu gestures, shared by the Dart gamepad path and the mirrored
+  // Android/Apple button events: Home opens the overlay at once, Start+Select
+  // does the same, and a plain Start hold falls back to it. A quick Start
+  // press is relayed to the core on release.
+  late final GameMenuChordDetector _menuChord = GameMenuChordDetector(
+    onOpenMenu: _openMenuFromPadGesture,
+    onPassThrough: _relayChordButton,
+  );
+  // The pad whose edges are being fed to the detector right now, so a Select
+  // relay honours that pad's mapping on the platforms that read pads in Dart.
+  String _chordGamepadId = '';
   bool _startHeld = false;
-  bool _startHoldConsumed = false;
+  // The one-time "here is the menu" hint; see [controllersChanged].
+  bool _notifiedMenuHint = false;
 
   // Desktop keyboard: keys map to RetroPad bits and the combined mask is sent
   // to the core.
@@ -320,6 +329,9 @@ class _NativeGamePlayerScreenState extends State<NativeGamePlayerScreen>
     // The pad belongs to the libretro core while a game is running, so UI level
     // pad navigation stays suppressed for the lifetime of this screen.
     GamepadSuppressor.push();
+    // ...while the session gate remembers the player owns a pad, so the
+    // navigation safety net can hand it back if the game ends badly.
+    GameSessionGate.begin();
     claimGameAudio();
     _events = _player.events.listen(
       _onEvent,
@@ -381,13 +393,16 @@ class _NativeGamePlayerScreenState extends State<NativeGamePlayerScreen>
     releaseGameAudio();
     _events?.cancel();
     _gamepadEvents?.cancel();
-    _startHoldTimer?.cancel();
     _coreMessageTimer?.cancel();
     _inputNoticeTimer?.cancel();
+    _menuChord.reset();
     _overlayScroll.dispose();
     _settingsScroll.dispose();
     _pickerScroll.dispose();
-    GamepadSuppressor.pop();
+    // Drain, not pop: the press that just confirmed "Exit" is still down and
+    // would otherwise activate the Play button on the details screen beneath.
+    GamepadSuppressor.popAfterRelease();
+    GameSessionGate.end();
     // Best-effort restore if disposed without going through an exit path.
     unawaited(_restoreSystemUi());
     // _exit() and _backOut() already await/queue their own stop() before
@@ -444,6 +459,12 @@ class _NativeGamePlayerScreenState extends State<NativeGamePlayerScreen>
             'No game controller connected — playing with the remote.',
           );
         }
+        // A real pad is present, so tell the player where the menu lives, once
+        // per session. A remote-only connection is the notice above, not this.
+        if (count > 0 && !navigationOnly && !_notifiedMenuHint) {
+          _notifiedMenuHint = true;
+          _showInputNotice(AppLocalizations.of(context).gameMenuHint);
+        }
       case 'menuPressed':
         _toggleOverlay();
       case 'remotePress':
@@ -455,6 +476,14 @@ class _NativeGamePlayerScreenState extends State<NativeGamePlayerScreen>
             !PlatformDetection.isAppleTV &&
             !_controllerMappingOpen) {
           _onStartButton(pressed);
+        } else if (index == 2 &&
+            !PlatformDetection.isAndroid &&
+            !_controllerMappingOpen &&
+            !_overlayOpen) {
+          // The Apple hosts mirror Select here, where it joins the chord with
+          // the deferred Start above. Android emits it only while the overlay
+          // is open, where the navigation branch below owns it.
+          _menuChord.select(pressed);
         } else if (_overlayOpen) {
           // The mapping screen is unmounted while confirming; fall through to _nav.
           if (_controllerMappingOpen && !_confirmingControllerMappingExit) {
@@ -535,36 +564,48 @@ class _NativeGamePlayerScreenState extends State<NativeGamePlayerScreen>
     8: 'cancel',
   }[index];
 
-  // Controller Start: a quick press is pulsed to the game on release, holding
-  // past the threshold opens the overlay, and while the overlay is open a press
-  // just closes it. tvOS keeps its native Start injection and menu button, so
-  // this tracker never runs there.
+  // Controller Start, through the shared chord detector: a quick press is
+  // pulsed to the game on release, holding past the threshold opens the
+  // overlay, and while the overlay is open a press just closes it. tvOS keeps
+  // its native Start injection and menu button, so this tracker never runs
+  // there.
   void _onStartButton(bool pressed) {
     if (pressed) {
       if (_overlayOpen) {
-        _startHoldConsumed = true;
+        // A Start with the overlay open simply closes it; any in-progress
+        // gesture is dropped so nothing pulses at the core on the way out.
+        _menuChord.reset();
         _toggleOverlay();
         return;
       }
-      _startHoldConsumed = false;
-      _startHoldTimer?.cancel();
-      _startHoldTimer = Timer(_startHoldDuration, () {
-        _startHoldTimer = null;
-        _startHoldConsumed = true;
-        if (mounted) {
-          setState(() => _startHeld = false);
-          _toggleOverlay();
-        }
-      });
+      _menuChord.start(true);
       if (mounted) setState(() => _startHeld = true);
-    } else {
-      _startHoldTimer?.cancel();
-      _startHoldTimer = null;
-      final consumed = _startHoldConsumed;
-      _startHoldConsumed = false;
-      if (mounted && _startHeld) setState(() => _startHeld = false);
-      if (!consumed) _player.pulseButton(3);
+      return;
     }
+    _menuChord.start(false);
+    if (mounted && _startHeld) setState(() => _startHeld = false);
+  }
+
+  /// A pad gesture completed: the Home/Guide button, the Select+Start chord,
+  /// or a Start hold. Toggles, matching the menu button on every other input.
+  void _openMenuFromPadGesture() {
+    if (!mounted) return;
+    _toggleOverlay();
+  }
+
+  /// A start/select edge the detector did not spend on the chord, back to the
+  /// core: a quick Start tap is pulsed, and Select keeps its normal bit on the
+  /// platforms where Dart owns the mask.
+  void _relayChordButton(bool isStart, bool pressed) {
+    if (isStart) {
+      _player.pulseButton(3);
+      return;
+    }
+    if (!_readsGamepadsInDart) return;
+    final bit = _bitForGamepadButton(_chordGamepadId, GamepadButton.back);
+    if (bit == null) return;
+    _gamepadMask = pressed ? _gamepadMask | bit : _gamepadMask & ~bit;
+    _sendMask();
   }
 
   void _sendMask() {
@@ -575,8 +616,24 @@ class _NativeGamePlayerScreenState extends State<NativeGamePlayerScreen>
     final button = event.button;
     if (button != null) {
       final pressed = event.value != 0;
+      if (button == GamepadButton.home && !_controllerMappingOpen) {
+        // The Guide button is the menu key: open at once, no hold.
+        _menuChord.home(pressed);
+        return;
+      }
       if (button == GamepadButton.start && !_controllerMappingOpen) {
+        _chordGamepadId = event.gamepadId;
         _onStartButton(pressed);
+        return;
+      }
+      if (button == GamepadButton.back &&
+          !_controllerMappingOpen &&
+          !_overlayOpen) {
+        // Select joins the chord on the same terms as Start, so a
+        // Select+Start press opens the menu without pulsing either to the
+        // core. While the overlay is open the navigation branch below owns it.
+        _chordGamepadId = event.gamepadId;
+        _menuChord.select(pressed);
         return;
       }
       if (_overlayOpen) {
@@ -1087,8 +1144,16 @@ class _NativeGamePlayerScreenState extends State<NativeGamePlayerScreen>
         // managed to read is not, so writes stay disabled for this session.
         _coreOptionsReadable = false;
       }
+      final overrides = softwareRenderingOverrides(
+        coreId,
+        hardwareRenderingEnabled: widget.hardwareRenderingEnabled,
+      );
+      _savedBeforeOverrides = {
+        for (final key in overrides.keys) key: settingsJson?[key],
+      };
       // Preserve stored values while filling missing options with app defaults.
       settingsJson = withCoreOptionDefaults(coreId, settingsJson);
+      if (overrides.isNotEmpty) settingsJson = {...?settingsJson, ...overrides};
       // Last check before starting the one-per-process native session: if the
       // screen was unmounted while settings were loading, starting it now
       // would leave a session running with nothing left to tear it down.
@@ -1525,6 +1590,9 @@ class _NativeGamePlayerScreenState extends State<NativeGamePlayerScreen>
 
   void _toggleOverlay() {
     if (_textureId == null || _savingForExit) return;
+    // The overlay owns the menu from here; abandon any in-progress pad
+    // gesture so its trailing edges can't pulse buttons at the core.
+    _menuChord.reset();
     if (_overlayOpen) {
       _overlayBack();
     } else {
@@ -1708,6 +1776,10 @@ class _NativeGamePlayerScreenState extends State<NativeGamePlayerScreen>
   /// would make a write a blind overwrite of settings we never saw.
   bool _coreOptionsReadable = true;
 
+  /// Saved values of the options [softwareRenderingOverrides] replaced this
+  /// session, null where nothing was saved.
+  Map<String, String?> _savedBeforeOverrides = const {};
+
   /// The one place emulator settings are written, so the retry policy and the
   /// save id cannot drift between the menu path and the exit path.
   ///
@@ -1726,10 +1798,11 @@ class _NativeGamePlayerScreenState extends State<NativeGamePlayerScreen>
     if (!_coreOptionsReadable) {
       throw StateError('emulator settings were not readable this session');
     }
+    final values = optionsToSave(options, _savedBeforeOverrides);
     return retryOnTransientFailure(
       () => games.putSave(
         _gameOptionsSaveId(coreId),
-        options.map((e) => '${e.key}=${e.value}').join('\n').codeUnits,
+        values.entries.map((e) => '${e.key}=${e.value}').join('\n').codeUnits,
         kind: 'settings',
       ),
       backoff: backoff,
@@ -2939,7 +3012,7 @@ class _NativeGamePlayerScreenState extends State<NativeGamePlayerScreen>
                 height: 18,
                 child: TweenAnimationBuilder<double>(
                   tween: Tween(begin: 0, end: 1),
-                  duration: _startHoldDuration,
+                  duration: kGameMenuHoldDuration,
                   builder: (_, value, _) => CircularProgressIndicator(
                     value: value,
                     strokeWidth: 2,

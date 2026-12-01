@@ -1,3 +1,5 @@
+import 'package:server_core/server_core.dart';
+
 import '../../l10n/app_localizations.dart';
 import '../../preference/preference_constants.dart';
 import '../models/aggregated_item.dart';
@@ -12,8 +14,9 @@ int latestMediaFetchLimitForCollection(
   String? collectionType, {
   required int defaultLimit,
   required int maxLimit,
+  bool hideWatched = false,
 }) {
-  if (_isTvCollectionType(collectionType)) {
+  if (_isTvCollectionType(collectionType) || hideWatched) {
     final expandedLimit = defaultLimit * 4;
     if (expandedLimit > maxLimit) {
       return maxLimit;
@@ -74,25 +77,117 @@ String genericDescriptorForCollectionType(
   };
 }
 
+int? _toNullableInt(dynamic value) {
+  if (value is int) return value;
+  if (value is num) return value.toInt();
+  if (value is String) return int.tryParse(value);
+  return null;
+}
+
+bool isRawItemWatchedForRecentRow(Map<String, dynamic> rawData) {
+  final userData = rawData['UserData'];
+  if (userData is! Map) return false;
+  if (userData['Played'] == true) return true;
+  final type = rawData['Type']?.toString();
+  final unplayedCount = _toNullableInt(userData['UnplayedItemCount']);
+  final childCount = _toNullableInt(rawData['ChildCount']);
+  if ((type == 'Series' || type == 'Season') &&
+      unplayedCount != null &&
+      unplayedCount <= 0 &&
+      (childCount == null || childCount > 0)) {
+    return true;
+  }
+  return false;
+}
+
+bool _isItemWatchedForRecentRow(AggregatedItem item) =>
+    isRawItemWatchedForRecentRow(item.rawData);
+
 List<AggregatedItem> normalizeLatestMediaItems(
   List<AggregatedItem> items, {
   String? collectionType,
   required int limit,
+  bool hideWatched = false,
 }) {
+  final sourceItems = hideWatched
+      ? items.where((item) => !_isItemWatchedForRecentRow(item)).toList()
+      : items;
+
   // Paging asks without a collection type, so a row that opened with series
   // cards would start handing back seasons part way along.
   final shouldCollapse =
       _isTvCollectionType(collectionType) ||
       (collectionType == null &&
-          items.any((i) => i.type == 'Episode' || i.type == 'Season'));
+          sourceItems.any((i) => i.type == 'Episode' || i.type == 'Season'));
 
-  final normalized = shouldCollapse ? _collapseLatestTvItems(items) : items;
+  final normalized = shouldCollapse
+      ? _collapseLatestTvItems(sourceItems)
+      : sourceItems;
 
   if (normalized.length <= limit) {
     return normalized;
   }
 
   return normalized.take(limit).toList();
+}
+
+/// Gives each series card built from an episode or season the show's own
+/// watched state, since an episode has no unwatched count and a season only
+/// counts its own episodes. A failed lookup keeps the cards as they were.
+Future<List<AggregatedItem>> withSeriesUserData(
+  List<AggregatedItem> cards,
+  ItemsApi? Function(String serverId) itemsApiFor,
+) async {
+  // A card built from an episode or season keeps that item's SeriesId, while
+  // a show the server sent as a series already has its own counts.
+  final idsByServer = <String, List<String>>{};
+  for (final card in cards) {
+    if (card.type == 'Series' && card.seriesId == card.id) {
+      idsByServer.putIfAbsent(card.serverId, () => []).add(card.id);
+    }
+  }
+  final userData = <String, Map<String, dynamic>>{};
+  await Future.wait([
+    for (final MapEntry(key: serverId, value: ids) in idsByServer.entries)
+      if (itemsApiFor(serverId) case final api?)
+        _seriesUserData(api, ids).then((found) {
+          for (final MapEntry(:key, :value) in found.entries) {
+            userData['$serverId|$key'] = value;
+          }
+        }),
+  ]);
+  if (userData.isEmpty) return cards;
+  return [
+    for (final card in cards)
+      if (userData['${card.serverId}|${card.id}'] case final data?)
+        AggregatedItem(
+          id: card.id,
+          serverId: card.serverId,
+          rawData: {...card.rawData, 'UserData': data},
+        )
+      else
+        card,
+  ];
+}
+
+Future<Map<String, Map<String, dynamic>>> _seriesUserData(
+  ItemsApi api,
+  List<String> ids,
+) async {
+  try {
+    final response = await api
+        .getItems(ids: ids, fields: 'UserData')
+        .timeout(const Duration(seconds: 6));
+    return {
+      for (final item in response['Items'] as List? ?? const [])
+        if (item is Map && item['Id'] != null && item['UserData'] is Map)
+          item['Id'].toString(): Map<String, dynamic>.from(
+            item['UserData'] as Map,
+          ),
+    };
+  } catch (_) {
+    return const {};
+  }
 }
 
 List<AggregatedItem> _collapseLatestTvItems(List<AggregatedItem> items) {
@@ -130,6 +225,9 @@ AggregatedItem? _seriesCardForLatestTvItem(AggregatedItem item) {
   rawData['Name'] = seriesName;
   rawData.remove('IndexNumber');
   rawData.remove('ParentIndexNumber');
+  // The episode's or season's own ids would match a different title than the
+  // series when copies are folded across servers.
+  rawData.remove('ProviderIds');
 
   // A season's parent is the series so its tag fits the id set below, but an
   // episode's parent is the season and that tag would not match the series.
@@ -171,6 +269,17 @@ AggregatedItem? _seriesCardForLatestTvItem(AggregatedItem item) {
     imageTags['Thumb'] = seriesThumbImageTag;
   } else {
     imageTags.remove('Thumb');
+  }
+
+  // The show's logo comes as the parent logo, so it only fits when the
+  // parent is the series.
+  final seriesLogoImageTag = item.parentLogoItemId == seriesId
+      ? item.seriesLogoImageTag
+      : null;
+  if (seriesLogoImageTag != null && seriesLogoImageTag.isNotEmpty) {
+    imageTags['Logo'] = seriesLogoImageTag;
+  } else {
+    imageTags.remove('Logo');
   }
 
   rawData['ImageTags'] = imageTags;

@@ -5,6 +5,7 @@ import '../../theme/focus_foreground.dart';
 import '../../widgets/bounded_network_image.dart';
 import '../../widgets/offline_aware_image.dart';
 import '../../widgets/anime_marker_badge.dart';
+import '../../widgets/poster_badges.dart';
 import '../../../data/repositories/anime_marker_repository.dart';
 import '../../widgets/identify_dialog.dart';
 import '../../widgets/media_badge.dart';
@@ -27,11 +28,13 @@ import '../../../data/repositories/tmdb_repository.dart';
 import '../../../data/services/background_service.dart';
 import '../../../data/services/auto_download_service.dart';
 import '../../../data/services/download_service.dart';
+import '../../../data/utils/video_range_label.dart';
 import '../../../data/models/download_quality.dart';
 import '../../../data/database/offline_database.dart';
 import '../../../data/models/lyrics.dart';
 import '../../../data/repositories/offline_repository.dart';
 import '../../../data/services/media_server_client_factory.dart';
+import '../../../data/services/book_parts.dart';
 import '../../../data/services/book_reader_service.dart';
 import '../../../data/services/theme_music_service.dart';
 import '../../../data/services/youtube_stream_resolver.dart';
@@ -54,6 +57,10 @@ import 'nouveau/nouveau_detail_content.dart';
 import 'nouveau/hero/nouveau_action_buttons.dart';
 import 'modern/modern_detail_content.dart';
 import 'spotlight/spotlight_detail_content.dart';
+import 'frost/frost_detail_content.dart';
+import 'premiere/premiere_detail_content.dart';
+import 'quick_look/quick_look_detail_content.dart';
+import 'stage/stage_detail_content.dart';
 import 'person_links_row.dart';
 import 'playlist_sort_filter_bar.dart';
 import '../../widgets/skeleton/skeleton_detail_screen.dart';
@@ -74,7 +81,9 @@ import '../../../preference/seerr_preferences.dart';
 import '../../../ui/mixins/focus_state_mixin.dart';
 import '../../../auth/repositories/user_repository.dart';
 import '../../../util/focus/key_event_utils.dart';
+import '../../../util/date_format_util.dart';
 import '../../../util/overview_text.dart';
+import '../../../util/personal_rating_intervals.dart';
 import '../../../util/seerr_credits.dart';
 import '../../navigation/destinations.dart';
 import '../../widgets/adaptive/adaptive_dialog.dart';
@@ -86,6 +95,7 @@ import '../../widgets/logo_view.dart';
 import '../../widgets/media_card.dart';
 import '../../widgets/marquee_text.dart';
 import '../../widgets/seerr/seerr_cancel_request_dialog.dart';
+import '../../widgets/seerr/seerr_different_release_dialog.dart';
 import '../../widgets/seerr/seerr_collection_banner.dart';
 import '../../widgets/seerr/seerr_image_urls.dart';
 import '../../widgets/seerr/seerr_item_chips.dart';
@@ -113,6 +123,8 @@ import '../../widgets/focus/can_claim_initial_focus.dart';
 import '../../widgets/focus/context_action.dart';
 import '../../widgets/focus/context_menu_sheet.dart';
 import '../../widgets/live_tv/incomplete_recording.dart';
+import '../../widgets/live_tv/shared_recording_warning.dart';
+import '../../../data/services/recording_owners_service.dart';
 import '../../widgets/focus/dpad_list_tile.dart';
 import '../../widgets/focus/focusable_button.dart';
 import '../../widgets/focus/menu_action_row.dart';
@@ -124,7 +136,9 @@ import '../../../playback/known_defects.dart';
 import '../../../playback/server_shuffle_queue.dart';
 import '../../../syncplay/syncplay_manager.dart';
 import '../../../watch_party/silo_watch_party_manager.dart';
+import '../livetv/recording_from_start.dart';
 import '../watch_party/silo_watch_party_screen.dart';
+import '../watch_party/watch_together_route.dart';
 import '../../../util/audio_labels.dart';
 import '../../../util/detail_trailer.dart';
 import '../../../util/download_utils.dart';
@@ -244,6 +258,22 @@ void _deleteItemInBackground(
   );
 }
 
+/// For a Live TV recording other users also own, asks the shared warning
+/// instead of the generic delete confirmation. Null when it isn't a shared
+/// recording, so the caller shows today's confirmation. Any item is asked
+/// about, since a finished recording comes back as an Episode, Movie or Video;
+/// the plugin only names owners for recordings.
+Future<bool?> _confirmSharedRecordingDelete(
+  BuildContext context,
+  AggregatedItem item,
+) async {
+  if (item.isFolder || item.type == 'Playlist') return null;
+  if (!ownersCoverServer(item.serverId)) return null;
+  final others = await freshOtherOwners(OwnedKind.item, item.id);
+  if (others.isEmpty || !context.mounted) return null;
+  return confirmSharedDelete(context, others);
+}
+
 Future<bool> _showDeleteConfirmationDialog(
   BuildContext context, {
   required String title,
@@ -282,6 +312,7 @@ class ItemDetailScreen extends StatefulWidget {
   final String itemId;
   final String? serverId;
   final bool autoPlay;
+  final String? libraryId;
 
   /// Only used to resolve an IMDb-keyed Seerr id by searching for it.
   final String? seerrTitle;
@@ -290,6 +321,14 @@ class ItemDetailScreen extends StatefulWidget {
   /// see [ItemDetailViewModel.contextSeasonId].
   final String? contextSeasonId;
 
+  /// Opens as Quick Look's drawer over the screen underneath, which keeps its
+  /// own backdrop and theme music.
+  final bool quickLook;
+
+  /// The item as the card that opened this page held it, drawn while the full
+  /// item loads. A link or a reload has none and loads by id alone.
+  final AggregatedItem? cardItem;
+
   const ItemDetailScreen({
     super.key,
     required this.itemId,
@@ -297,6 +336,9 @@ class ItemDetailScreen extends StatefulWidget {
     this.autoPlay = false,
     this.seerrTitle,
     this.contextSeasonId,
+    this.quickLook = false,
+    this.libraryId,
+    this.cardItem,
   });
 
   @override
@@ -318,9 +360,12 @@ class _ItemDetailScreenState extends State<ItemDetailScreen>
   String? _selectedMediaSourceId;
   bool _showNavbar = true;
   bool _actionsExpanded = false;
+  bool _fullPageOpened = false;
   Timer? _focusedBackdropDebounce;
   String? _lastFocusedBackdropItemId;
-  String? _lastDetailBackdropItemId;
+  String? _lastDetailBackdropKey;
+  String? _lastDetailItemId;
+  bool _showedCardCopy = false;
   final GlobalKey<NouveauDetailContentState> _nouveauContentKey =
       GlobalKey<NouveauDetailContentState>();
   final Map<String, String> _focusedPrimaryBackdropUrlCache =
@@ -351,6 +396,8 @@ class _ItemDetailScreenState extends State<ItemDetailScreen>
       mutations: ItemMutationRepository(client),
       mdbListRepository: GetIt.instance<MdbListRepository>(),
       tmdbRepository: GetIt.instance<TmdbRepository>(),
+      libraryId: widget.libraryId,
+      cardItem: widget.cardItem,
     );
     _viewModel.seerrOnlyTitle = widget.seerrTitle;
     _viewModel.addListener(_onChanged);
@@ -399,7 +446,7 @@ class _ItemDetailScreenState extends State<ItemDetailScreen>
     final nouveauHandled =
         nouveauState?.restoreBackdropAfterResume() ?? false;
 
-    if (!nouveauHandled) {
+    if (!nouveauHandled && !widget.quickLook) {
       final item = _viewModel.item;
       if (item != null) {
         _backgroundService.setBackground(item, context: BlurContext.details);
@@ -460,7 +507,8 @@ class _ItemDetailScreenState extends State<ItemDetailScreen>
     _themeMusicService.unregisterDetailScreen(this);
     _backgroundSub?.cancel();
     _focusedBackdropDebounce?.cancel();
-    if (_backgroundService.currentUrl == _backdropUrl.value) {
+    if (!widget.quickLook &&
+        _backgroundService.currentUrl == _backdropUrl.value) {
       _backgroundService.clearBackgrounds();
     }
     _backdropUrl.dispose();
@@ -494,39 +542,94 @@ class _ItemDetailScreenState extends State<ItemDetailScreen>
     }
     setState(() {});
     final item = _viewModel.item;
+    if (item != null &&
+        widget.quickLook &&
+        !_fullPageOpened &&
+        _viewModel.state == ItemDetailState.ready &&
+        !detailPageDraws(item.type)) {
+      // Quick Look draws what Stage and Premiere do. Anything else gets its
+      // full page instead of a drawer.
+      _fullPageOpened = true;
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) _openFullPage();
+      });
+      return;
+    }
+    _maybeLoadParentCollections();
     if (item != null) {
-      bool needInitialBackdrop = _lastDetailBackdropItemId != item.id;
-      if (item.type == 'Playlist' &&
-          _viewModel.tracks.isNotEmpty &&
-          _lastFocusedBackdropItemId == null) {
+      final useTrackBackdrop = usesFirstTrackBackdrop(item, _viewModel.tracks);
+      final backdropKey = detailBackdropKey(_backgroundService, item);
+      bool needInitialBackdrop = _lastDetailBackdropKey != backdropKey;
+      if (useTrackBackdrop && _lastFocusedBackdropItemId == null) {
         needInitialBackdrop = true;
       }
 
       if (needInitialBackdrop) {
-        _lastDetailBackdropItemId = item.id;
+        _lastDetailBackdropKey = backdropKey;
         _focusedPrimaryBackdropUrlCache.clear();
 
-        final target = (item.type == 'Playlist' && _viewModel.tracks.isNotEmpty)
-            ? _viewModel.tracks.first
-            : item;
-        _backgroundService.setBackground(target, context: BlurContext.details);
-        _backdropUrl.value = _backgroundService.currentUrl;
-
-        if (item.type == 'Playlist' && _viewModel.tracks.isNotEmpty) {
-          _onBackdropItemFocused(_viewModel.tracks.first);
+        final target = useTrackBackdrop ? _viewModel.tracks.first : item;
+        if (!widget.quickLook) {
+          _backgroundService.setBackground(
+            target,
+            context: BlurContext.details,
+          );
+          _backdropUrl.value = _backgroundService.currentUrl;
         }
 
+        if (useTrackBackdrop) {
+          _onBackdropItemFocused(_viewModel.tracks.first);
+        }
+      }
+      if (_viewModel.isCardCopy) {
+        _showedCardCopy = true;
+      } else if (_showedCardCopy) {
+        _showedCardCopy = false;
+        // The card copy's content clears the play-button target on its way
+        // out, after the full item's content has claimed it.
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (mounted &&
+              _viewModel.state == ItemDetailState.ready &&
+              !PlatformDetection.useMobileUi &&
+              _initialContentFocusNode != null) {
+            NavigationLayout.focusDetailsPlayButtonNotifier.value =
+                _initialContentFocusNode;
+          }
+        });
+      }
+      if (!_viewModel.isCardCopy && _lastDetailItemId != item.id) {
+        _lastDetailItemId = item.id;
         if (item.mediaSources.isNotEmpty) {
           _selectedMediaSourceId = item.mediaSources.first['Id']?.toString();
         } else {
           _selectedMediaSourceId = null;
         }
       }
-      if (!_themeMusicStarted) {
+      // The card's copy hasn't been through the parental gate yet.
+      if (!_themeMusicStarted && !widget.quickLook && !_viewModel.isCardCopy) {
         _themeMusicStarted = true;
         _themeMusicService.playForItem(item);
       }
     }
+  }
+
+  /// Swaps Quick Look's drawer for the full page at the same address.
+  void _openFullPage() {
+    final uri = GoRouterState.of(context).uri;
+    context.pushReplacement(
+      uri
+          .replace(queryParameters: {...uri.queryParameters, 'full': 'true'})
+          .toString(),
+    );
+  }
+
+  /// Quick Look's full page is Modern.
+  DetailScreenStyle get _style {
+    if (widget.quickLook) return DetailScreenStyle.quickLook;
+    final style = _prefs.effectiveDetailScreenStyle;
+    return style == DetailScreenStyle.quickLook
+        ? DetailScreenStyle.modern
+        : style;
   }
 
   void _onBackdropItemFocused(AggregatedItem focusedItem) {
@@ -580,7 +683,21 @@ class _ItemDetailScreenState extends State<ItemDetailScreen>
     final sectionsChanged = sections != _sectionVisibility;
     _sectionVisibility = sections;
     setState(() {});
+    _maybeLoadParentCollections();
     if (sectionsChanged) _recoverFocusAfterSectionChange();
+  }
+
+  void _maybeLoadParentCollections() {
+    const section = DetailSection.collections;
+    final style = _style;
+    final drawsCollections = style == DetailScreenStyle.frost
+        ? !detailPageDraws(_viewModel.item?.type)
+        : section.isAvailableIn(style);
+    if (!widget.quickLook &&
+        drawsCollections &&
+        _sectionVisibility.shows(section)) {
+      unawaited(_viewModel.loadParentCollections());
+    }
   }
 
   /// A change synced from another device can take away the section that has
@@ -606,7 +723,7 @@ class _ItemDetailScreenState extends State<ItemDetailScreen>
 
   void _resumeThemeMusicIfEligible() {
     final item = _viewModel.item;
-    if (item == null) return;
+    if (item == null || widget.quickLook || _viewModel.isCardCopy) return;
     // There is no theme song on a server that has never heard of this title.
     if (_viewModel.isSeerrOnly) return;
 
@@ -637,6 +754,13 @@ class _ItemDetailScreenState extends State<ItemDetailScreen>
     // gating on it leaves those pages with no way back at all.
     final showBackButton =
         _viewModel.state != ItemDetailState.ready || _showNavbar;
+
+    if (widget.quickLook) {
+      return RequestInitialFocus(
+        targetNode: node,
+        child: QuickLookFrame(child: _buildBody(context)),
+      );
+    }
 
     Widget body = NavigationLayout(
       showBackButton: showBackButton,
@@ -784,7 +908,7 @@ class _ItemDetailScreenState extends State<ItemDetailScreen>
   Widget _buildBody(BuildContext context) {
     return switch (_viewModel.state) {
       ItemDetailState.loading => DetailScreenSkeleton(
-        style: _prefs.effectiveDetailScreenStyle,
+        style: _style,
         prefs: _prefs,
       ),
       // Nothing about the title, deliberately. No artwork, no name, and no
@@ -828,7 +952,7 @@ class _ItemDetailScreenState extends State<ItemDetailScreen>
           ],
         ),
       ),
-      ItemDetailState.ready => switch (_prefs.effectiveDetailScreenStyle) {
+      ItemDetailState.ready => _guardCardCopy(switch (_style) {
         DetailScreenStyle.classic => _DetailContent(
           viewModel: _viewModel,
           prefs: _prefs,
@@ -854,7 +978,7 @@ class _ItemDetailScreenState extends State<ItemDetailScreen>
           detailFallsBackToModern(_viewModel.item?.type)
             ? _buildModernContent()
             : NouveauDetailContent(
-                key: _nouveauContentKey,
+                key: _viewModel.isCardCopy ? null : _nouveauContentKey,
                 viewModel: _viewModel,
                 prefs: _prefs,
                 backdropUrl: _backdropUrl,
@@ -894,8 +1018,100 @@ class _ItemDetailScreenState extends State<ItemDetailScreen>
           onActionsExpandedChanged: (val) =>
               setState(() => _actionsExpanded = val),
         ),
-      },
+
+        DetailScreenStyle.stage =>
+          detailPageDraws(_viewModel.item?.type)
+            ? StageDetailContent(
+                viewModel: _viewModel,
+                prefs: _prefs,
+                backdropUrl: _backdropUrl,
+                selectedMediaSourceId: _selectedMediaSourceId,
+                initialFocusNode: _ensureInitialFocusNode(),
+                onSelectedMediaSourceChanged: (id) {
+                  setState(() => _selectedMediaSourceId = id);
+                  _viewModel.load(mediaSourceId: id);
+                },
+                autoPlay: widget.autoPlay,
+                actionsExpanded: _actionsExpanded,
+                onActionsExpandedChanged: (val) =>
+                    setState(() => _actionsExpanded = val),
+                onToggleNavbar: (show) => setState(() => _showNavbar = show),
+                onCollapseBiography: () => setState(() {}),
+              )
+            : _buildModernContent(),
+
+        DetailScreenStyle.premiere =>
+          detailPageDraws(_viewModel.item?.type)
+            ? PremiereDetailContent(
+                viewModel: _viewModel,
+                prefs: _prefs,
+                backdropUrl: _backdropUrl,
+                selectedMediaSourceId: _selectedMediaSourceId,
+                initialFocusNode: _ensureInitialFocusNode(),
+                onSelectedMediaSourceChanged: (id) {
+                  setState(() => _selectedMediaSourceId = id);
+                  _viewModel.load(mediaSourceId: id);
+                },
+                autoPlay: widget.autoPlay,
+                actionsExpanded: _actionsExpanded,
+                onActionsExpandedChanged: (val) =>
+                    setState(() => _actionsExpanded = val),
+                onToggleNavbar: (show) => setState(() => _showNavbar = show),
+              )
+            : _buildModernContent(),
+
+        DetailScreenStyle.quickLook =>
+          detailPageDraws(_viewModel.item?.type)
+            ? QuickLookDetailContent(
+                viewModel: _viewModel,
+                prefs: _prefs,
+                selectedMediaSourceId: _selectedMediaSourceId,
+                initialFocusNode: _ensureInitialFocusNode(),
+                onSelectedMediaSourceChanged: (id) {
+                  setState(() => _selectedMediaSourceId = id);
+                  _viewModel.load(mediaSourceId: id);
+                },
+                autoPlay: widget.autoPlay,
+                actionsExpanded: _actionsExpanded,
+                onActionsExpandedChanged: (val) =>
+                    setState(() => _actionsExpanded = val),
+                onOpenFullPage: _openFullPage,
+              )
+            : const SizedBox.shrink(),
+
+        DetailScreenStyle.frost =>
+          detailPageDraws(_viewModel.item?.type)
+            ? FrostDetailContent(
+                viewModel: _viewModel,
+                prefs: _prefs,
+                selectedMediaSourceId: _selectedMediaSourceId,
+                initialFocusNode: _ensureInitialFocusNode(),
+                onSelectedMediaSourceChanged: (id) {
+                  setState(() => _selectedMediaSourceId = id);
+                  _viewModel.load(mediaSourceId: id);
+                },
+                autoPlay: widget.autoPlay,
+                actionsExpanded: _actionsExpanded,
+                onActionsExpandedChanged: (val) =>
+                    setState(() => _actionsExpanded = val),
+              )
+            : _buildModernContent(),
+      }),
     };
+  }
+
+  // The card's copy is only drawn. Nothing on it can be pressed or focused,
+  // and the full item builds the content afresh, so each style sets itself up
+  // and takes the first focus from the whole item.
+  Widget _guardCardCopy(Widget content) {
+    final cardCopy = _viewModel.isCardCopy;
+    return IgnorePointer(
+      ignoring: cardCopy,
+      child: ExcludeFocus(
+        excluding: cardCopy,
+        child: KeyedSubtree(key: ValueKey(cardCopy), child: content),
+      ),
+    );
   }
 }
 
@@ -965,6 +1181,14 @@ class _DetailContentState extends State<_DetailContent> {
   FocusNode? _publishedNavbarTarget;
   final Map<FocusNode, ScrollController> _sectionScrollControllers =
       <FocusNode, ScrollController>{};
+
+  /// Where a row rests when focus enters or leaves it, for a row that doesn't
+  /// start at its first item. An episode's season row starts on that episode.
+  final Map<FocusNode, double> _sectionRestOffsets = <FocusNode, double>{};
+
+  /// The episode whose season row has been scrolled to it, so that happens
+  /// once per episode rather than on every rebuild.
+  String? _episodesRowPlacedFor;
   final Set<FocusNode> _pendingSectionFocusRetries = <FocusNode>{};
   final FocusNode _firstChapterFocusNode = FocusNode(
     debugLabel: 'detailFirstChapter',
@@ -1080,18 +1304,24 @@ class _DetailContentState extends State<_DetailContent> {
     return controller;
   }
 
-  void _resetSectionHorizontalOffset(FocusNode? sectionFocusNode) {
+  /// Returns whether the row was there to move.
+  bool _resetSectionHorizontalOffset(FocusNode? sectionFocusNode) {
     if (sectionFocusNode == null) {
-      return;
+      return false;
     }
     final controller = _sectionScrollControllers[sectionFocusNode];
     if (controller == null || !controller.hasClients) {
-      return;
+      return false;
     }
-    final minOffset = controller.position.minScrollExtent;
-    if (controller.offset != minOffset) {
-      controller.jumpTo(minOffset);
+    final position = controller.position;
+    final restOffset =
+        (position.minScrollExtent +
+                (_sectionRestOffsets[sectionFocusNode] ?? 0))
+            .clamp(position.minScrollExtent, position.maxScrollExtent);
+    if (controller.offset != restOffset) {
+      controller.jumpTo(restOffset);
     }
+    return true;
   }
 
   bool _isLaidOutFocusNode(FocusNode target) {
@@ -1152,9 +1382,8 @@ class _DetailContentState extends State<_DetailContent> {
   FocusNode? _headerOverviewFocusNode(AggregatedItem item) {
     if (hidesMediaDescription(
       itemType: item.type,
-      hideMediaDescription: prefs.get(
-        UserPreferences.hideDetailsMediaDescription,
-      ),
+      prefs: prefs,
+      isSeerr: viewModel.isSeerrOnly,
     )) {
       return null;
     }
@@ -1276,7 +1505,12 @@ class _DetailContentState extends State<_DetailContent> {
     }
 
     _scheduleSingleSectionFocusRetry(target, alignment: alignment);
-    return KeyEventResult.ignored;
+    // A row resting past its start can need a frame to build the card it was
+    // just moved to. The press is spoken for meanwhile, so the default
+    // traversal doesn't send focus somewhere else first.
+    return _sectionRestOffsets.containsKey(target)
+        ? KeyEventResult.handled
+        : KeyEventResult.ignored;
   }
 
   KeyEventResult Function(int index, KeyEvent event)? _buildVerticalRowHandler({
@@ -1748,6 +1982,7 @@ class _DetailContentState extends State<_DetailContent> {
       'MusicAlbum' || 'Playlist' => _buildAlbumContent(context, item),
       'BoxSet' => _buildBoxSetContent(context, item),
       'Photo' => _buildPhotoContent(item),
+      'BookSeries' => _buildBookContent(context, item),
       _ =>
         _isReadableBookItem(item)
             ? _buildBookContent(context, item)
@@ -1873,6 +2108,11 @@ class _DetailContentState extends State<_DetailContent> {
   }
 
   List<Widget> _buildBookContent(BuildContext context, AggregatedItem item) {
+    final isSeries = item.type == 'BookSeries';
+    final booksInSeries = isSeries
+        ? viewModel.seriesBooks
+        : const <AggregatedItem>[];
+    item = viewModel.seriesFeaturedBook ?? item;
     final l10n = AppLocalizations.of(context);
     final author = _bookAuthorName(item);
     final authorDisplay = author ?? l10n.unknownAuthor;
@@ -1888,6 +2128,9 @@ class _DetailContentState extends State<_DetailContent> {
         _visibility.shows(DetailSection.moreLikeThis);
     final similarFocusNode = showSimilar
         ? _sectionFocusNode('detailBookSimilar')
+        : null;
+    final bookFocusNode = isSeries
+        ? _sectionFocusNode('detailSeriesBook')
         : null;
     final coverTag = item.primaryImageTag;
     const coverWidth = 132.0;
@@ -2012,9 +2255,11 @@ class _DetailContentState extends State<_DetailContent> {
           text: overview,
           focusNode: overviewFocusNode,
           onArrowUp: () => _requestSectionFocus(actionButtonsFocusNode),
-          onArrowDown: similarFocusNode != null
-              ? () => _requestSectionFocus(similarFocusNode)
-              : null,
+          onArrowDown: bookFocusNode != null
+              ? () => _requestSectionFocus(bookFocusNode)
+              : similarFocusNode != null
+                  ? () => _requestSectionFocus(similarFocusNode)
+                  : null,
           onArrowLeft: () => _tryFocusSidebar(),
           onCollapse: () => setState(() {}),
           style: const TextStyle(
@@ -2032,6 +2277,32 @@ class _DetailContentState extends State<_DetailContent> {
             height: 1.5,
           ),
         ),
+      if (booksInSeries.isNotEmpty) ...[
+        const SizedBox(height: 32),
+        HorizontalScrollSection(
+          title: l10n.books,
+          titleStyle: Theme.of(context).textTheme.titleLarge?.copyWith(
+            color: ThemeRegistry.active.id == ThemeRegistry.neonPulseId
+            ? AppColorScheme.onSurface
+            : Colors.white,
+            fontWeight: FontWeight.w700,
+          ),
+          builder: (_, ctrl) => DetailSimilarRow(
+            items: booksInSeries,
+            imageApi: viewModel.imageApi,
+            prefs: prefs,
+            firstItemFocusNode: bookFocusNode,
+            onItemLongPress: _showItemContextMenu,
+            scrollController: ctrl,
+            onItemKeyEvent: _buildVerticalRowHandler(
+              sourceFocusNode: bookFocusNode,
+              upTarget: overviewFocusNode ?? actionButtonsFocusNode,
+              itemCount: booksInSeries.length,
+              consumeDownWhenNoTarget: true,
+            ),
+          )
+        )
+      ],
       if (item.genres.isNotEmpty &&
           _visibility.shows(DetailSection.bookGenres)) ...[
         const SizedBox(height: 20),
@@ -2198,24 +2469,33 @@ class _DetailContentState extends State<_DetailContent> {
     TextStyle? titleStyle,
     double gap = 32,
     void Function(AggregatedItem item)? onItemLongPress,
+    VoidCallback? onNearEnd,
   }) {
     final node = _sectionFocusNode(label);
     return _SectionSpec(
       focusNode: node,
       gap: gap,
-      build: (links) => HorizontalScrollSection(
-        title: title,
-        titleStyle: titleStyle,
-        builder: (_, ctrl) => DetailSimilarRow(
-          items: items,
-          imageApi: viewModel.imageApi,
-          prefs: prefs,
-          onItemLongPress: onItemLongPress ?? _showItemContextMenu,
-          scrollController: _trackSectionScrollController(node, ctrl),
-          firstItemFocusNode: node,
-          onItemKeyEvent: _sectionRowHandler(node, links, items.length),
-        ),
-      ),
+      build: (links) {
+        final keys = _sectionRowHandler(node, links, items.length);
+        return HorizontalScrollSection(
+          title: title,
+          titleStyle: titleStyle,
+          builder: (_, ctrl) => DetailSimilarRow(
+            items: items,
+            imageApi: viewModel.imageApi,
+            prefs: prefs,
+            onItemLongPress: onItemLongPress ?? _showItemContextMenu,
+            scrollController: _trackSectionScrollController(node, ctrl),
+            firstItemFocusNode: node,
+            onItemKeyEvent: onNearEnd == null
+                ? keys
+                : (index, event) {
+                    if (index >= items.length - 8) onNearEnd();
+                    return keys?.call(index, event) ?? KeyEventResult.ignored;
+                  },
+          ),
+        );
+      },
     );
   }
 
@@ -2442,7 +2722,7 @@ class _DetailContentState extends State<_DetailContent> {
       if (pieces.similar)
         row(
           l10n.similar,
-          state.similar,
+          pieces.similarItems,
           _sectionFocusNode('detailSeerrSimilar'),
         ),
       if (pieces.collection)
@@ -2594,6 +2874,21 @@ class _DetailContentState extends State<_DetailContent> {
         ? viewModel.episodes[currentEpisodeIndex + 1]
         : null;
 
+    // The season row starts on this episode, both where it rests and where
+    // focus lands coming down into it.
+    final startIndex = currentEpisodeIndex < 0 ? 0 : currentEpisodeIndex;
+    _sectionRestOffsets[episodesFocusNode] =
+        startIndex * _EpisodesRow.strideFor(context);
+    if (startIndex > 0 && _episodesRowPlacedFor != item.id) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        // Until the row is built there's nothing to move, so a later build
+        // tries again.
+        if (mounted && _resetSectionHorizontalOffset(episodesFocusNode)) {
+          _episodesRowPlacedFor = item.id;
+        }
+      });
+    }
+
     final specs = <_SectionSpec>[
       ?_metadataSpec(item, 'detailEpisodeMetadata'),
       ..._chapterAndExtraSpecs(context, item),
@@ -2622,6 +2917,7 @@ class _DetailContentState extends State<_DetailContent> {
                 ctrl,
               ),
               firstItemFocusNode: episodesFocusNode,
+              focusIndex: startIndex,
               onItemKeyEvent: _sectionRowHandler(
                 episodesFocusNode,
                 links,
@@ -3165,6 +3461,7 @@ class _DetailContentState extends State<_DetailContent> {
 
     final canDownloadAll =
         userCanDownload() &&
+        serverAllowsDownload(item.rawData) &&
         (item.type == 'MusicAlbum' ||
             item.type == 'AudioBook' ||
             (item.type == 'Playlist' &&
@@ -3559,11 +3856,17 @@ class _DetailContentState extends State<_DetailContent> {
   ) async {
     final l10n = AppLocalizations.of(context);
     final isPlaylist = item.type == 'Playlist';
-    final confirmed = await _showDeleteConfirmationDialog(
-      context,
-      title: isPlaylist ? l10n.deletePlaylist : l10n.deleteItem,
-      message: isPlaylist ? l10n.deletePlaylistMessage : l10n.deleteItemMessage,
-    );
+    final confirmed =
+        await _confirmSharedRecordingDelete(context, item) ??
+        (context.mounted
+            ? await _showDeleteConfirmationDialog(
+                context,
+                title: isPlaylist ? l10n.deletePlaylist : l10n.deleteItem,
+                message: isPlaylist
+                    ? l10n.deletePlaylistMessage
+                    : l10n.deleteItemMessage,
+              )
+            : false);
     if (!confirmed) return;
 
     appRouter.go(Destinations.home);
@@ -3710,6 +4013,7 @@ class _DetailContentState extends State<_DetailContent> {
       items: items,
       gap: first ? 8 : 32,
       onItemLongPress: _showBoxSetItemContextMenu,
+      onNearEnd: () => unawaited(viewModel.loadMoreCollectionItems()),
     );
 
     final specs = <_SectionSpec>[
@@ -4004,9 +4308,8 @@ class _HeaderSection extends StatelessWidget {
             item.overview!.isNotEmpty &&
             !hidesMediaDescription(
               itemType: item.type,
-              hideMediaDescription: prefs.get(
-                UserPreferences.hideDetailsMediaDescription,
-              ),
+              prefs: prefs,
+              isSeerr: viewModel.isSeerrOnly,
             )) ...[
           const SizedBox(height: 8),
           _OverviewText(
@@ -4227,11 +4530,19 @@ class DetailPosterImage extends StatelessWidget {
   final AggregatedItem item;
   final ImageApi imageApi;
 
-  const DetailPosterImage({required this.item, required this.imageApi});
+  /// Classic's own poster size when left out.
+  final Size? size;
+
+  const DetailPosterImage({
+    super.key,
+    required this.item,
+    required this.imageApi,
+    this.size,
+  });
 
   @override
   Widget build(BuildContext context) {
-    final posterSize = classicDetailPosterSize(context);
+    final posterSize = size ?? classicDetailPosterSize(context);
     final w = posterSize.width;
     final h = posterSize.height;
     final dpr = MediaQuery.devicePixelRatioOf(context);
@@ -4403,6 +4714,9 @@ class DetailMetadataRow extends StatelessWidget {
   /// Trailing badges from elsewhere, laid out with the technical chips.
   final List<Widget> extraBadges;
 
+  /// Centers both lines on any screen, for a title block that's centered.
+  final bool centered;
+
   const DetailMetadataRow({
     required this.item,
     this.selectedMediaSource,
@@ -4410,6 +4724,7 @@ class DetailMetadataRow extends StatelessWidget {
     this.seerrStatus,
     this.technicalOnly = false,
     this.extraBadges = const [],
+    this.centered = false,
   });
 
   @override
@@ -4434,13 +4749,20 @@ class DetailMetadataRow extends StatelessWidget {
       );
 
       final runtime = _runtimeForItem(item, selectedMediaSource);
+      final showFullDate = prefs.get(UserPreferences.detailShowFullDate);
+      final locale = Localizations.localeOf(context).toString();
 
       for (final entry in ordered) {
         if (hidden.contains(entry.id)) continue;
         switch (entry) {
           case DetailMetadataItem.year:
-            if (item.productionYear != null) {
-              parts.add(_text(theme, item.productionYear.toString()));
+            final dateText = formatDetailReleaseDate(
+              item,
+              showFullDate: showFullDate,
+              locale: locale,
+            );
+            if (dateText != null) {
+              parts.add(_text(theme, dateText));
             }
           case DetailMetadataItem.parentalRating:
             if (item.officialRating != null) {
@@ -4512,16 +4834,16 @@ class DetailMetadataRow extends StatelessWidget {
 
     final badges = tech?.badges ?? const <String>[];
 
-    final compact = !_useDesktopDetailLayout(context);
+    final center = centered || !_useDesktopDetailLayout(context);
 
     return Column(
-      crossAxisAlignment: compact
+      crossAxisAlignment: center
           ? CrossAxisAlignment.center
           : CrossAxisAlignment.start,
       children: [
         Wrap(
           crossAxisAlignment: WrapCrossAlignment.center,
-          alignment: compact ? WrapAlignment.center : WrapAlignment.start,
+          alignment: center ? WrapAlignment.center : WrapAlignment.start,
           spacing: 2,
           runSpacing: 4,
           children: separated,
@@ -4530,7 +4852,7 @@ class DetailMetadataRow extends StatelessWidget {
           Padding(
             padding: const EdgeInsets.only(top: 6),
             child: Wrap(
-              alignment: compact ? WrapAlignment.center : WrapAlignment.start,
+              alignment: center ? WrapAlignment.center : WrapAlignment.start,
               crossAxisAlignment: WrapCrossAlignment.center,
               spacing: 6,
               runSpacing: 4,
@@ -4688,6 +5010,26 @@ class DetailActionButtons extends StatefulWidget {
   /// Adds a Collections button to the row when set.
   final VoidCallback? onCollectionsPressed;
 
+  /// Names that button for what it opens, when that isn't Collections.
+  final String? collectionsLabel;
+
+  /// Leaves the audio, subtitle and version buttons out of the row, for a
+  /// style that offers them on their own through
+  /// [DetailActionButtonsState.trackChoices].
+  final bool omitTrackButtons;
+
+  /// A focused circle keeps its resting size and shows its label under it
+  /// instead of growing to fit it, for a row too narrow for a circle to grow.
+  final bool labelsUnderCircles;
+
+  /// Centers the modern row under a centered title instead of starting it at
+  /// the leading edge.
+  final bool centerRow;
+
+  /// Frost's toolbar: Play is a white pill and the rest are bare icons that
+  /// take a lighter platter when focused, with the label floating above.
+  final bool frosted;
+
   const DetailActionButtons({
     super.key,
     required this.viewModel,
@@ -4714,6 +5056,11 @@ class DetailActionButtons extends StatefulWidget {
     this.playlistTracksOverride,
     this.onExtrasPressed,
     this.onCollectionsPressed,
+    this.collectionsLabel,
+    this.omitTrackButtons = false,
+    this.labelsUnderCircles = false,
+    this.centerRow = false,
+    this.frosted = false,
   });
 
   @override
@@ -5583,6 +5930,7 @@ class _HorizontalActionRowState extends State<_HorizontalActionRow> {
   bool _hasOverflow = false;
   int _fitCount = 1;
   double _effectiveButtonWidth = 108.0;
+  Key? _focusedChildKey;
 
   @override
   void initState() {
@@ -5594,7 +5942,15 @@ class _HorizontalActionRowState extends State<_HorizontalActionRow> {
   @override
   void didUpdateWidget(covariant _HorizontalActionRow oldWidget) {
     super.didUpdateWidget(oldWidget);
-    WidgetsBinding.instance.addPostFrameCallback((_) => _updateScrollMetrics());
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      _updateScrollMetrics();
+      // A focused button shifts when the ones before it come and go, and it's
+      // only scrolled to when focus moves, so it could slide out of view.
+      final key = _focusedChildKey;
+      if (key == null) return;
+      final index = widget.children.indexWhere((child) => child.key == key);
+      if (index >= 0) _scrollToIndex(index);
+    });
   }
 
   @override
@@ -5701,11 +6057,18 @@ class _HorizontalActionRowState extends State<_HorizontalActionRow> {
               for (var i = 0; i < widget.children.length; i++) ...[
                 if (i > 0) SizedBox(width: widget.spacing),
                 Focus(
+                  // Lets a button's element follow it when the ones before it
+                  // come and go.
+                  key: widget.children[i].key,
                   canRequestFocus: false,
                   skipTraversal: true,
                   onFocusChange: (focused) {
+                    final key = widget.children[i].key;
                     if (focused) {
+                      _focusedChildKey = key;
                       _scrollToIndex(i);
+                    } else if (_focusedChildKey == key) {
+                      _focusedChildKey = null;
                     }
                   },
                   child: widget.children[i],
@@ -5731,9 +6094,11 @@ class _HorizontalActionRowState extends State<_HorizontalActionRow> {
         const double horizontalPadding = 14.0;
         const double totalPadding = horizontalPadding * 2;
 
-        final double availableWidth = constraints.maxWidth - totalPadding;
         final double stride = bWidth + spacing;
-        int fitCount = ((availableWidth + spacing) / stride).floor();
+        // With no width limit there's nothing to scroll, so every button fits.
+        int fitCount = constraints.hasBoundedWidth
+            ? ((constraints.maxWidth - totalPadding + spacing) / stride).floor()
+            : widget.children.length;
         fitCount = fitCount.clamp(1, widget.children.length);
         _fitCount = fitCount;
 
@@ -5870,12 +6235,33 @@ class DetailActionButtonsState extends State<DetailActionButtons> {
     return _primaryFocusNodes[listIndex];
   }
 
+  /// Focus nodes of the row's actions, one per action rather than per slot.
+  /// An action that comes or goes (Restart once the resume point is cleared)
+  /// shifts the slots after it, and a node tied to a slot would leave focus on
+  /// whichever button slid under it.
+  final Map<Object, FocusNode> _actionFocusNodes = {};
+
+  /// What sits in each slot of the first and second row in the last build.
+  List<Object> _rowPrimaryIds = const [];
+  List<Object> _rowExtraIds = const [];
+
+  /// The node each action was given in the last build.
+  Map<Object, FocusNode> _nodeByAction = const {};
+
+  FocusNode _actionFocusNode(Object id) => _actionFocusNodes.putIfAbsent(
+    id,
+    () => FocusNode(debugLabel: 'detail_action_$id'),
+  );
+
   /// Returns the focus node for extra-row button [index], matching the same
   /// logic used when assigning focus nodes during build so index 0 always
   /// resolves to [widget.extraFirstFocusNode] when provided.
   FocusNode _extraFocusNode(int index) {
     if (index == 0 && widget.extraFirstFocusNode != null) {
       return widget.extraFirstFocusNode!;
+    }
+    if (index < _rowExtraIds.length) {
+      return _actionFocusNode(_rowExtraIds[index]);
     }
     while (_extraFocusNodes.length <= index) {
       _extraFocusNodes.add(
@@ -5896,21 +6282,26 @@ class DetailActionButtonsState extends State<DetailActionButtons> {
   FocusNode _primaryNodeAt(int index, int count) {
     if (index == 0) return widget.tvPlayFocusNode ?? _primaryFocusNode(0);
     if (index == count - 1) {
-      return widget.actionRowRightFocusNode ?? _primaryFocusNode(index);
+      return widget.actionRowRightFocusNode ?? _primaryNodePlain(index);
     }
-    return _primaryFocusNode(index);
+    return _primaryNodePlain(index);
   }
 
   /// Resolves the focus node for primary-row button [index] in an overflow row,
   /// where the More button owns the right-edge node separately.
-  FocusNode _primaryNodePlain(int index) => index == 0
-      ? (widget.tvPlayFocusNode ?? _primaryFocusNode(0))
-      : _primaryFocusNode(index);
+  FocusNode _primaryNodePlain(int index) {
+    if (index == 0) return widget.tvPlayFocusNode ?? _primaryFocusNode(0);
+    if (index < _rowPrimaryIds.length) {
+      return _actionFocusNode(_rowPrimaryIds[index]);
+    }
+    return _primaryFocusNode(index);
+  }
 
   /// Focuses the nearest mounted button along [nodeAt], scanning from [from] by
   /// [step]. Skips slots that currently render nothing (unattached focus node),
   /// e.g. the hidden delete-download action, so the d-pad chain is never
-  /// stranded on an invisible button.
+  /// stranded on an invisible button. A node keeps its context after its
+  /// button goes away, so check that the context is still mounted.
   bool _focusAdjacent(
     FocusNode Function(int) nodeAt,
     int from,
@@ -5919,7 +6310,7 @@ class DetailActionButtonsState extends State<DetailActionButtons> {
   ) {
     for (var i = from; i >= 0 && i < count; i += step) {
       final node = nodeAt(i);
-      if (node.context != null) {
+      if (node.context?.mounted == true) {
         node.requestFocus();
         return true;
       }
@@ -5929,7 +6320,7 @@ class DetailActionButtonsState extends State<DetailActionButtons> {
 
   void _focusFirstRowButton(int index, int primaryCount) {
     final targetIndex = index.clamp(0, primaryCount - 1);
-    _primaryFocusNode(targetIndex).requestFocus();
+    _primaryNodePlain(targetIndex).requestFocus();
   }
 
   String? _tvPlayFocusAppliedForItemId;
@@ -5952,12 +6343,14 @@ class DetailActionButtonsState extends State<DetailActionButtons> {
       setState(() {});
     });
     _checkOffline();
+    _loadRecordingOwners();
     _maybeTriggerAutoPlay();
   }
 
   @override
   void dispose() {
     _downloadService?.removeListener(_onDownloadChanged);
+    _recordingOwners?.removeListener(_onOwnersChanged);
     _userSub?.cancel();
     _localTvPlayFocusNode.dispose();
     _overflowMoreFocusNode.dispose();
@@ -5966,6 +6359,9 @@ class DetailActionButtonsState extends State<DetailActionButtons> {
       node.dispose();
     }
     for (final node in _extraFocusNodes) {
+      node.dispose();
+    }
+    for (final node in _actionFocusNodes.values) {
       node.dispose();
     }
     super.dispose();
@@ -6163,6 +6559,11 @@ class DetailActionButtonsState extends State<DetailActionButtons> {
     _focusTarget(widget.downTarget, alignment: 0.42);
   }
 
+  /// A full width Play sits over the other buttons rather than beside them,
+  /// so Right from it leaves the row when the host has somewhere to send it.
+  bool get _rightFromPlayLeavesRow =>
+      widget.fullWidthPrimary && widget.onArrowRightAtEnd != null;
+
   /// The width both button kinds are laid out at when focused, and the one the
   /// circles are actually capped to.
   static const _modernFocusedFloor = 200.0;
@@ -6235,7 +6636,7 @@ class DetailActionButtonsState extends State<DetailActionButtons> {
   void _focusUpTarget() {
     final upTarget = widget.upTarget;
     if (upTarget != null &&
-        upTarget.context != null &&
+        upTarget.context?.mounted == true &&
         upTarget.canRequestFocus) {
       upTarget.requestFocus();
     } else if (NavigationLayout.focusNavbarNotifier.value != null) {
@@ -6263,19 +6664,20 @@ class DetailActionButtonsState extends State<DetailActionButtons> {
     });
   }
 
-  void _ensureTvPlayFocus(String itemId) {
+  /// [node] defaults to Play's. A person page leads with Favorite instead.
+  void _ensureTvPlayFocus(String itemId, {FocusNode? node}) {
     if (PlatformDetection.useMobileUi) return;
     if (_tvPlayFocusAppliedForItemId == itemId) return;
-    _tryRequestPlayFocus(itemId, 0);
+    _tryRequestPlayFocus(itemId, 0, node);
   }
 
-  void _tryRequestPlayFocus(String itemId, int attempt) {
+  void _tryRequestPlayFocus(String itemId, int attempt, FocusNode? target) {
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted) return;
       // Inside the retry rather than on the way in, since it runs for
       // seconds and a panel can open partway through it.
       if (!canClaimInitialFocus(context)) return;
-      final node = _tvPlayFocusNode;
+      final node = target ?? _tvPlayFocusNode;
       if (node.context != null && node.canRequestFocus) {
         node.requestFocus();
         if (node.hasFocus) {
@@ -6287,7 +6689,7 @@ class DetailActionButtonsState extends State<DetailActionButtons> {
       if (attempt + 1 >= 60) return;
       Future<void>.delayed(const Duration(milliseconds: 50), () {
         if (!mounted) return;
-        _tryRequestPlayFocus(itemId, attempt + 1);
+        _tryRequestPlayFocus(itemId, attempt + 1, target);
       });
     });
   }
@@ -6569,6 +6971,14 @@ class DetailActionButtonsState extends State<DetailActionButtons> {
         : PersonalRatingStyle.thumbs;
   }
 
+  int _personalRatingIntervals() =>
+      _personalRatingStyle() != PersonalRatingStyle.thumbs &&
+          viewModel.supportsFractionalRatings
+      ? GetIt.instance<UserPreferences>().get(
+          UserPreferences.personalRatingIntervals,
+        )
+      : defaultPersonalRatingIntervals;
+
   bool? _displayRatingLikes(AggregatedItem item) =>
       item.personalRatingLikes ??
       (item.personalRating == null
@@ -6589,11 +6999,11 @@ class DetailActionButtonsState extends State<DetailActionButtons> {
         return likes ? l10n.like : l10n.dislike;
       case PersonalRatingStyle.stars:
         if (rating == null) return l10n.rate;
-        final stars = rating / 2;
-        if (stars == 0) return l10n.personalRatingOutOfFive('0');
-        final fullStars = stars.floor();
-        final hasHalfStar = stars - fullStars >= 0.25;
-        return '${'★' * fullStars}${hasHalfStar ? '½' : ''}';
+        return formatPersonalStarActionLabel(
+          rating,
+          _personalRatingIntervals(),
+          l10n.personalRatingOutOfFive('0'),
+        );
       case PersonalRatingStyle.numeric:
         return rating == null ? l10n.rate : l10n.personalRatingRated;
     }
@@ -6605,12 +7015,114 @@ class DetailActionButtonsState extends State<DetailActionButtons> {
     return PersonalRatingDialog.show(
       context,
       style: _personalRatingStyle(),
+      intervals: _personalRatingIntervals(),
       rating: item.personalRating,
       likes: _displayRatingLikes(item),
       onSetThumbRating: viewModel.setThumbRating,
       onSetNumericRating: viewModel.setNumericRating,
       onClearRating: viewModel.clearRating,
     );
+  }
+
+  RecordingOwnersService? _recordingOwners;
+  String? _ownersLookedUpFor;
+  // The item whose owners lookup is in flight, and whether owners changed
+  // meanwhile (its answer may then be dropped, so one more read follows).
+  String? _ownersLookupPendingFor;
+  bool _ownersChangedDuringLookup = false;
+
+  /// Whether this recording can be added to the current user's own
+  /// recordings: the plugin keeps owners, the owners are known, the user isn't
+  /// one, and the item is a recording. A finished recording isn't typed
+  /// Recording, so the plugin's word or known owners also count.
+  bool _canClaimRecording(AggregatedItem item) {
+    final owners = _recordingOwners;
+    if (owners == null || !owners.supported) return false;
+    if (!ownersCoverServer(item.serverId)) return false;
+    if (owners.isMine(OwnedKind.item, item.id) != false) return false;
+    return item.type == 'Recording' ||
+        owners.isRecording(item.id) == true ||
+        owners.ownersOf(OwnedKind.item, item.id).isNotEmpty;
+  }
+
+  /// Reads who owns the shown item, once per item. The service is looked up
+  /// and listened to once, even before the plugin is known to keep owners, and
+  /// that same reference is released in dispose.
+  void _loadRecordingOwners() {
+    final item = viewModel.item;
+    if (item == null || item.isFolder || !ownersCoverServer(item.serverId)) {
+      return;
+    }
+    if (_recordingOwners == null) {
+      final getIt = GetIt.instance;
+      if (!getIt.isRegistered<RecordingOwnersService>()) return;
+      _recordingOwners = getIt<RecordingOwnersService>()
+        ..addListener(_onOwnersChanged);
+    }
+    final owners = _recordingOwners!;
+    if (!owners.supported) return;
+    if (_ownersLookedUpFor == item.id) return;
+    _ownersLookedUpFor = item.id;
+    _ownersLookupPendingFor = item.id;
+    _ownersChangedDuringLookup = false;
+    unawaited(
+      owners.lookup(itemIds: [item.id]).catchError((_) {}).then((_) {
+        if (_ownersLookupPendingFor != item.id) return;
+        _ownersLookupPendingFor = null;
+        if (!mounted) return;
+        if (_ownersChangedDuringLookup) {
+          _ownersChangedDuringLookup = false;
+          _rereadOwnersIfUnknown();
+        }
+        setState(() {});
+      }),
+    );
+  }
+
+  // Reads the shown item's owners again when they aren't known, unless a read
+  // for it is already in flight; that read then decides once it answers.
+  void _rereadOwnersIfUnknown() {
+    final owners = _recordingOwners;
+    final item = viewModel.item;
+    if (owners == null ||
+        !owners.supported ||
+        item == null ||
+        GetIt.instance<UserRepository>().currentUser == null ||
+        owners.isMine(OwnedKind.item, item.id) != null) {
+      return;
+    }
+    if (_ownersLookupPendingFor == item.id) {
+      _ownersChangedDuringLookup = true;
+      return;
+    }
+    _ownersLookedUpFor = null;
+    _loadRecordingOwners();
+  }
+
+  void _onOwnersChanged() {
+    if (!mounted) return;
+    // Owners dropped (a recording changed) or support arrived late: read them
+    // again. A failed lookup doesn't notify, so this can't loop.
+    _rereadOwnersIfUnknown();
+    setState(() {});
+  }
+
+  Future<void> _claimRecording(BuildContext context, AggregatedItem item) async {
+    final l10n = AppLocalizations.of(context);
+    final messenger = ScaffoldMessenger.of(context);
+    try {
+      // The claim goes to the active server, which can change after the
+      // button was offered.
+      if (!ownersCoverServer(item.serverId)) throw StateError('Another server');
+      await joinRecording(OwnedKind.item, item.id);
+      messenger.showSnackBar(
+        SnackBar(content: Text(l10n.addedToMyRecordings)),
+      );
+    } catch (_) {
+      messenger.showSnackBar(
+        SnackBar(content: Text(l10n.unableToCreateRecording)),
+      );
+    }
   }
 
   @override
@@ -6624,6 +7136,7 @@ class DetailActionButtonsState extends State<DetailActionButtons> {
     if (oldWidget.itemId != widget.itemId) {
       _availableOffline = false;
       _checkOffline();
+      _loadRecordingOwners();
     }
     // Auto play can be asked for again once the first has been used up.
     if (widget.autoPlay && !oldWidget.autoPlay) _autoPlayTriggered = false;
@@ -6741,9 +7254,30 @@ class DetailActionButtonsState extends State<DetailActionButtons> {
           prefs,
         );
 
+  // Held back for a moment while the late lookups land, so the row shows with
+  // its buttons at once instead of growing one after the rest. It still lays
+  // out, so nothing below it moves when it fades in. Focus is kept out too, or
+  // OK on a remote would press an invisible Play. The rebuild that shows the
+  // row asks for Play's focus again.
   @override
   Widget build(BuildContext context) {
-    final item = viewModel.item!;
+    final settled = viewModel.actionsSettled;
+    return ExcludeFocus(
+      excluding: !settled,
+      child: IgnorePointer(
+        ignoring: !settled,
+        child: AnimatedOpacity(
+          opacity: settled ? 1 : 0,
+          duration: const Duration(milliseconds: 100),
+          child: _buildActions(context),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildActions(BuildContext context) {
+    final featuredBook = viewModel.seriesFeaturedBook;
+    final item = featuredBook ?? viewModel.item!;
     final l10n = AppLocalizations.of(context);
     // Only grab initial focus when this screen is actually in front. A settings
     // panel change (detail style or theme) rebuilds the details underneath the
@@ -6761,13 +7295,19 @@ class DetailActionButtonsState extends State<DetailActionButtons> {
           compact &&
           (item.tmdbId?.isNotEmpty ?? false) &&
           GetIt.instance<PluginSyncService>().seerrAvailable;
+      final favoriteFocusNode = widget.tvPlayFocusNode ?? _primaryFocusNode(0);
+      // Autofocus alone tries once, and misses while the row is still held
+      // back. With no heart Display has this node, so it needs the same help.
+      if (autofocusPlay) {
+        _ensureTvPlayFocus(item.id, node: favoriteFocusNode);
+      }
       final normalizedPrimaryButtons = [
         if (canFavorite)
           _DetailActionButton(
             label: item.isFavorite ? l10n.favorited : l10n.favorite,
             icon: Icons.favorite,
             isPrimary: !compact,
-            focusNode: widget.tvPlayFocusNode ?? _primaryFocusNode(0),
+            focusNode: favoriteFocusNode,
             autofocus: autofocusPlay,
             onPressed: viewModel.toggleFavorite,
             isActive: item.isFavorite,
@@ -6871,15 +7411,7 @@ class DetailActionButtonsState extends State<DetailActionButtons> {
     }
 
     final prefs = GetIt.instance<UserPreferences>();
-    // The arrangement is the user's own, and it can't speak for what this
-    // device allows, which is what isOffered is for. Kids Mode hands the
-    // screen to someone else entirely, so it offers its own fixed set rather
-    // than whatever the parent switched off for themselves.
-    final hidden = prefs.get(UserPreferences.kidsModeEnabled)
-        ? const <String>{}
-        : detailButtonLayout.hidden(prefs);
-    bool shows(DetailButton button) =>
-        button.isOffered && (!button.canHide || !hidden.contains(button.id));
+    final shows = _buttonVisibility();
 
     final isNeon = ThemeRegistry.active.id == ThemeRegistry.neonPulseId;
     final isPhoto = item.type == 'Photo';
@@ -6912,7 +7444,10 @@ class DetailActionButtonsState extends State<DetailActionButtons> {
         boxSetAllWatched = item.isPlayed;
         boxSetAllUnwatched = !item.isPlayed;
       } else {
-        boxSetAllWatched = items.every((e) => e.isPlayed);
+        // A watched set with an item being rewatched resumes like a set in
+        // progress.
+        boxSetAllWatched =
+            items.every((e) => e.isPlayed) && latestRewatch(items) == null;
         boxSetAllUnwatched = items.every(
           (e) =>
               !e.isPlayed &&
@@ -6928,8 +7463,14 @@ class DetailActionButtonsState extends State<DetailActionButtons> {
     bool seasonAllWatched = false;
     bool seasonAllUnwatched = false;
     AggregatedItem? seasonNextUpEp;
+    AggregatedItem? seasonRewatchEp;
     if (isSeason && viewModel.episodes.isNotEmpty) {
       seasonAllWatched = viewModel.episodes.every((e) => e.isPlayed);
+      if (seasonAllWatched) {
+        seasonRewatchEp = latestRewatch(
+          viewModel.episodes.where(isEligibleNextEpisodeCandidate),
+        );
+      }
       seasonAllUnwatched = viewModel.episodes.every(
         (e) =>
             !e.isPlayed &&
@@ -6955,7 +7496,9 @@ class DetailActionButtonsState extends State<DetailActionButtons> {
     ).where((s) => s['Type'] == 'Audio').toList();
 
     final canShowDownloadActions =
-        _isDownloadable(item.type) && userCanDownload();
+        _isDownloadable(item.type) &&
+        serverAllowsDownload(item.rawData) &&
+        userCanDownload();
 
     final String playButtonLabel;
     if (isPhoto) {
@@ -6963,7 +7506,9 @@ class DetailActionButtonsState extends State<DetailActionButtons> {
     } else if (isBook) {
       playButtonLabel = hasProgress ? l10n.resumeReading : l10n.read;
     } else if (isSeason) {
-      if (seasonAllWatched) {
+      if (seasonRewatchEp != null) {
+        playButtonLabel = l10n.resume;
+      } else if (seasonAllWatched) {
         playButtonLabel = l10n.replay;
       } else if (seasonAllUnwatched) {
         playButtonLabel = l10n.play;
@@ -7019,15 +7564,22 @@ class DetailActionButtonsState extends State<DetailActionButtons> {
       autofocus: autofocusPlay,
       onPressed: () {
         if (isSeason && viewModel.episodes.isNotEmpty) {
-          final targetEp = seasonNextUpEp ?? viewModel.episodes[0];
-          _play(context, targetEp, resume: seasonNextUpEp != null);
+          final targetEp =
+              seasonRewatchEp ?? seasonNextUpEp ?? viewModel.episodes[0];
+          _play(
+            context,
+            targetEp,
+            resume: seasonRewatchEp != null || seasonNextUpEp != null,
+          );
         } else {
+          // A watched series or box set may have an episode being rewatched,
+          // which only the queue fetched on play can tell.
           _play(
             context,
             item,
             resume: isBoxSet
-                ? (!boxSetAllWatched && !boxSetAllUnwatched)
-                : (!isPhoto && hasProgress),
+                ? !boxSetAllUnwatched
+                : (!isPhoto && (hasProgress || (isSeries && isFullyWatched))),
           );
         }
       },
@@ -7042,6 +7594,7 @@ class DetailActionButtonsState extends State<DetailActionButtons> {
     final seerr = overlay != null && overlay.state.tmdbId != 0 ? overlay : null;
     final onWatchlist = seerr?.state.onUserWatchlist ?? false;
     final seerrTrailer = seerr?.state.bestTrailer;
+    final seriesName = item.seriesName?.trim() ?? '';
 
     final byButton = <DetailButton, Widget>{
       if (_supportsShuffle(item) && shows(DetailButton.shuffle))
@@ -7068,7 +7621,8 @@ class DetailActionButtonsState extends State<DetailActionButtons> {
                 )
               : null,
         ),
-      if (isPlayableVideo &&
+      if (!widget.omitTrackButtons &&
+          isPlayableVideo &&
           audioStreams.length > 1 &&
           shows(DetailButton.audio))
         DetailButton.audio: _DetailActionButton(
@@ -7076,7 +7630,8 @@ class DetailActionButtonsState extends State<DetailActionButtons> {
           icon: Icons.audiotrack,
           onPressed: () => _showAudioSelector(context, audioStreams),
         ),
-      if (isPlayableVideo &&
+      if (!widget.omitTrackButtons &&
+          isPlayableVideo &&
           (subtitleStreams.isNotEmpty || _canDownloadRemoteSubtitles(item)) &&
           shows(DetailButton.subtitles))
         DetailButton.subtitles: _DetailActionButton(
@@ -7084,7 +7639,8 @@ class DetailActionButtonsState extends State<DetailActionButtons> {
           icon: Icons.subtitles,
           onPressed: () => _openSubtitleSelector(context, item),
         ),
-      if (isPlayableMedia &&
+      if (!widget.omitTrackButtons &&
+          isPlayableMedia &&
           item.mediaSources.length > 1 &&
           shows(DetailButton.version))
         DetailButton.version: _DetailActionButton(
@@ -7132,8 +7688,6 @@ class DetailActionButtonsState extends State<DetailActionButtons> {
           onPressed: () => _isInSyncPlayGroup()
               ? _watchWithGroup(context, item)
               : _pickForWatchParty(context, item),
-          isActive: true,
-          activeColor: AppColorScheme.accent,
         ),
       if (shows(DetailButton.watched))
         DetailButton.watched: _DetailActionButton(
@@ -7170,6 +7724,7 @@ class DetailActionButtonsState extends State<DetailActionButtons> {
           },
           iconBuilder: (size, color) => _PersonalRatingActionIcon(
             style: _personalRatingStyle(),
+            intervals: _personalRatingIntervals(),
             rating: item.personalRating,
             likes: _displayRatingLikes(item),
             size: size,
@@ -7216,6 +7771,26 @@ class DetailActionButtonsState extends State<DetailActionButtons> {
           onPressed: () => context.push(
             Destinations.item(item.seriesId!, serverId: item.serverId),
           ),
+        ),
+      // A series page features one of its own books, which mustn't link back.
+      if (item.type == 'Book' &&
+          featuredBook == null &&
+          seriesName.isNotEmpty &&
+          shows(DetailButton.goToSeries))
+        DetailButton.goToSeries: _DetailActionButton(
+          label: l10n.goToSeries,
+          icon: Icons.book,
+          onPressed: () async {
+            final libraryId = await viewModel.libraryIdOf(item);
+            if (!context.mounted) return;
+            context.push(
+              Destinations.item(
+                'bookSeries:$seriesName',
+                serverId: item.serverId,
+                libraryId: libraryId,
+              ),
+            );
+          },
         ),
       if (shows(DetailButton.seerrRequest))
         DetailButton.seerrRequest: ?_seerrRequestButton(
@@ -7271,6 +7846,12 @@ class DetailActionButtonsState extends State<DetailActionButtons> {
           icon: DetailButton.keepAsComplete.icon,
           onPressed: () => keepRecordingAsComplete(context, item.id),
         ),
+      if (_canClaimRecording(item) && shows(DetailButton.addToMyRecordings))
+        DetailButton.addToMyRecordings: _DetailActionButton(
+          label: l10n.addToMyRecordings,
+          icon: DetailButton.addToMyRecordings.icon,
+          onPressed: () => _claimRecording(context, item),
+        ),
       if (_adminActionsFor(item).isNotEmpty && shows(DetailButton.admin))
         DetailButton.admin: _DetailActionButton(
           label: l10n.admin,
@@ -7283,7 +7864,9 @@ class DetailActionButtonsState extends State<DetailActionButtons> {
 
     // Taking a request back rides in the same arrangement slot as the track's
     // request button, so moving or hiding seerrRequest carries its cancel
-    // along with it.
+    // along with it. Swapping a stuck download for another release rides with
+    // Manage Requests the same way, since both are an admin's request tools,
+    // and that keeps the synced button arrangement free of a new id.
     final cancelByButton = <DetailButton, Widget>{
       if (shows(DetailButton.seerrRequest))
         DetailButton.seerrRequest: ?_seerrCancelButton(
@@ -7298,6 +7881,20 @@ class DetailActionButtonsState extends State<DetailActionButtons> {
           seerr,
           l10n,
           is4k: true,
+        ),
+      // Only on the title itself. A season or episode page shows the series'
+      // download, and offering there to swap another season's pack would
+      // surprise.
+      if (seerr != null &&
+          item.type != 'Season' &&
+          item.type != 'Episode' &&
+          seerr.state.hd.replaceableDownload != null &&
+          shows(DetailButton.seerrManage))
+        DetailButton.seerrManage: _DetailActionButton(
+          label: l10n.seerrGetDifferentRelease,
+          icon: Icons.find_replace,
+          onPressed: () =>
+              showSeerrDifferentReleaseDialog(context: context, vm: seerr),
         ),
     };
 
@@ -7363,7 +7960,7 @@ class DetailActionButtonsState extends State<DetailActionButtons> {
         : null;
     final collectionsButton = widget.onCollectionsPressed != null
         ? _DetailActionButton(
-            label: l10n.detailSectionCollections,
+            label: widget.collectionsLabel ?? l10n.detailSectionCollections,
             icon: Icons.collections_bookmark_outlined,
             onPressed: widget.onCollectionsPressed!,
           )
@@ -7376,6 +7973,17 @@ class DetailActionButtonsState extends State<DetailActionButtons> {
       for (final button in _orderedButtons(prefs)) ...[
         ?byButton[button],
         ?cancelByButton[button],
+      ],
+    ];
+    // What each button is, in the same order, so its focus node and element
+    // follow it when the buttons before it come and go.
+    final allIds = <Object>[
+      if (primaryAction != null) 'primary',
+      if (extrasButton != null) 'extras',
+      if (collectionsButton != null) 'collections',
+      for (final button in _orderedButtons(prefs)) ...[
+        if (byButton[button] != null) button,
+        if (cancelByButton[button] != null) ('cancel', button),
       ],
     ];
 
@@ -7412,13 +8020,18 @@ class DetailActionButtonsState extends State<DetailActionButtons> {
     }
 
     if (widget.nouveauStyle) {
-      final orderedSecondaryButtons = <_DetailActionButton>[
+      final orderedSecondary = <(Object, _DetailActionButton)>[
         for (final detailButton in _orderedButtons(prefs)) ...[
           if (byButton[detailButton] case final btn?)
-            ?_actionForOverflow(context, btn),
+            if (_actionForOverflow(context, btn) case final action?)
+              (detailButton, action),
           if (cancelByButton[detailButton] case final btn?)
-            ?_actionForOverflow(context, btn),
+            if (_actionForOverflow(context, btn) case final action?)
+              (('cancel', detailButton), action),
         ],
+      ];
+      final secondaryNodes = [
+        for (final (id, _) in orderedSecondary) _actionFocusNode(id),
       ];
 
       // A null primary only means there is nothing to play, and the secondary
@@ -7483,21 +8096,18 @@ class DetailActionButtonsState extends State<DetailActionButtons> {
                   ? _focusDownTarget
                   : null,
               onArrowLeft: _focusSidebar,
-              onArrowRight: orderedSecondaryButtons.isNotEmpty
-                  ? () => _primaryFocusNode(1).requestFocus()
+              onArrowRight: secondaryNodes.isNotEmpty
+                  ? () => secondaryNodes.first.requestFocus()
                   : widget.onArrowRightAtEnd,
             );
 
-      final secondaryActions = orderedSecondaryButtons.asMap().entries.map((
-        entry,
-      ) {
+      final secondaryActions = orderedSecondary.asMap().entries.map((entry) {
         final index = entry.key;
-        final button = entry.value;
-        final focusIndex = index + 1;
+        final (_, button) = entry.value;
 
         return _toNouveauAction(
           button,
-          focusNode: _primaryFocusNode(focusIndex),
+          focusNode: secondaryNodes[index],
           onArrowUp:
               NavigationLayout.focusNavbarNotifier.value != null ||
                   widget.upTarget != null
@@ -7512,10 +8122,10 @@ class DetailActionButtonsState extends State<DetailActionButtons> {
               ? (primaryButton == null
                     ? _focusSidebar
                     : () => primaryFocusNode.requestFocus())
-              : () => _primaryFocusNode(focusIndex - 1).requestFocus(),
-          onArrowRight: index == orderedSecondaryButtons.length - 1
+              : () => secondaryNodes[index - 1].requestFocus(),
+          onArrowRight: index == secondaryNodes.length - 1
               ? widget.onArrowRightAtEnd
-              : () => _primaryFocusNode(focusIndex + 1).requestFocus(),
+              : () => secondaryNodes[index + 1].requestFocus(),
         );
       }).toList();
 
@@ -7555,9 +8165,9 @@ class DetailActionButtonsState extends State<DetailActionButtons> {
     final buttonRunSpacing = compact ? 10.0 : 12.0 * desktopScale;
     final maxVisible = _calculateMaxVisibleButtons(context);
 
-    final List<Widget> primaryButtons;
-    final List<Widget> extraButtons;
-    final bool needsOverflow;
+    List<Widget> primaryButtons;
+    List<Widget> extraButtons;
+    bool needsOverflow;
 
     final bool isTvSeries = item.type == 'Series';
     final bool isTvSeason = item.type == 'Season';
@@ -7647,6 +8257,39 @@ class DetailActionButtonsState extends State<DetailActionButtons> {
       }
     }
 
+    final idOf = Map<Widget, Object>.identity();
+    for (var i = 0; i < allButtons.length; i++) {
+      idOf[allButtons[i]] = allIds[i];
+    }
+    // Add to My Recordings lives in the More menu only, so the visible row
+    // stays as it is even when a recording has few buttons.
+    final claimIndex = allIds.indexOf(DetailButton.addToMyRecordings);
+    if (claimIndex >= 0) {
+      final claim = allButtons[claimIndex];
+      if (primaryButtons.contains(claim)) {
+        primaryButtons = [
+          for (final button in primaryButtons)
+            if (!identical(button, claim)) button,
+        ];
+        extraButtons = [...extraButtons, claim];
+        needsOverflow = true;
+      }
+    }
+    _rowPrimaryIds = [for (final button in primaryButtons) idOf[button]!];
+    _rowExtraIds = [for (final button in extraButtons) idOf[button]!];
+    // The page's own nodes stay with their slot, so an action that moves into
+    // or out of one changes node. Focus follows the action, not the node.
+    final focused = FocusManager.instance.primaryFocus;
+    final focusedAction = _nodeByAction.entries
+        .where((entry) => identical(entry.value, focused))
+        .firstOrNull
+        ?.key;
+    final nodeByAction = <Object, FocusNode>{};
+    Widget keyed(Widget button, Widget wired, FocusNode node) {
+      nodeByAction[idOf[button]!] = node;
+      return KeyedSubtree(key: ValueKey(idOf[button]), child: wired);
+    }
+
     final isRtl = Directionality.of(context) == TextDirection.rtl;
 
     final Widget rowContent;
@@ -7657,11 +8300,12 @@ class DetailActionButtonsState extends State<DetailActionButtons> {
         final existingUp = button is _DetailActionButton
             ? button.onArrowUp
             : null;
-        return _wireButton(
+        final fNode = index == allButtons.length - 1
+            ? (widget.actionRowRightFocusNode ?? _primaryNodePlain(index))
+            : _primaryNodePlain(index);
+        final wired = _wireButton(
           button,
-          focusNode: index == allButtons.length - 1
-              ? (widget.actionRowRightFocusNode ?? _primaryNodePlain(index))
-              : _primaryNodePlain(index),
+          focusNode: fNode,
           onArrowUp:
               existingUp ??
               (NavigationLayout.focusNavbarNotifier.value != null ||
@@ -7681,6 +8325,10 @@ class DetailActionButtonsState extends State<DetailActionButtons> {
           },
           onArrowDown: widget.downTarget != null ? _focusDownTarget : null,
           onArrowRight: () {
+            if (index == 0 && _rightFromPlayLeavesRow) {
+              widget.onArrowRightAtEnd!();
+              return;
+            }
             final step = isRtl ? -1 : 1;
             if (!_focusAdjacent(
               (i) => _primaryNodeAt(i, allButtons.length),
@@ -7692,8 +8340,10 @@ class DetailActionButtonsState extends State<DetailActionButtons> {
             }
           },
         );
+        return keyed(button, wired, fNode);
       }).toList();
-      final rowAlignment = widget.modernStyle
+      final startsRow = widget.modernStyle && !widget.centerRow;
+      final rowAlignment = startsRow
           ? AlignmentDirectional.centerStart
           : Alignment.center;
       // A classic tile grows a line when its label wraps, so the tiles line
@@ -7716,7 +8366,7 @@ class DetailActionButtonsState extends State<DetailActionButtons> {
                 crossAxisAlignment: widget.modernStyle
                     ? WrapCrossAlignment.center
                     : WrapCrossAlignment.start,
-                alignment: widget.modernStyle
+                alignment: startsRow
                     ? WrapAlignment.start
                     : WrapAlignment.center,
                 children: normalizedButtons,
@@ -7731,10 +8381,8 @@ class DetailActionButtonsState extends State<DetailActionButtons> {
         final existingUp = button is _DetailActionButton
             ? button.onArrowUp
             : null;
-        final fNode = index == 0
-            ? (widget.tvPlayFocusNode ?? _primaryFocusNode(0))
-            : _primaryFocusNode(index);
-        return _wireButton(
+        final fNode = _primaryNodePlain(index);
+        final wired = _wireButton(
           button,
           focusNode: fNode,
           onFocused: () => widget.onFocusExtra?.call(false),
@@ -7756,6 +8404,10 @@ class DetailActionButtonsState extends State<DetailActionButtons> {
             }
           },
           onArrowRight: () {
+            if (index == 0 && _rightFromPlayLeavesRow) {
+              widget.onArrowRightAtEnd!();
+              return;
+            }
             // Skip any unmounted slot (e.g. hidden delete-download) and fall
             // through to the More button so it is always reachable.
             final step = isRtl ? -1 : 1;
@@ -7773,24 +8425,14 @@ class DetailActionButtonsState extends State<DetailActionButtons> {
               ? () => _focusSecondRowButton(index, extraButtons.length)
               : (widget.downTarget != null ? _focusDownTarget : null),
         );
+        return keyed(button, wired, fNode);
       }).toList();
 
       final normalizedExtraButtons = extraButtons.asMap().entries.map((entry) {
         final index = entry.key;
         final button = entry.value;
-        final fNode = (index == 0 && widget.extraFirstFocusNode != null)
-            ? widget.extraFirstFocusNode!
-            : (() {
-                while (_extraFocusNodes.length <= index) {
-                  _extraFocusNodes.add(
-                    FocusNode(
-                      debugLabel: 'extra_btn_${_extraFocusNodes.length}',
-                    ),
-                  );
-                }
-                return _extraFocusNodes[index];
-              })();
-        return _wireButton(
+        final fNode = _extraFocusNode(index);
+        final wired = _wireButton(
           button,
           focusNode: fNode,
           onFocused: () {
@@ -7830,6 +8472,7 @@ class DetailActionButtonsState extends State<DetailActionButtons> {
           },
           suppressAutoScrollToTop: true,
         );
+        return keyed(button, wired, fNode);
       }).toList();
 
       final moreButton = _DetailActionButton(
@@ -7922,7 +8565,9 @@ class DetailActionButtonsState extends State<DetailActionButtons> {
           // Primary row keeps the More/Less button pinned at its end; the extra
           // buttons reveal in a second wrap below, so More/Less never moves.
           rowContent = Align(
-            alignment: AlignmentDirectional.centerStart,
+            alignment: widget.centerRow
+                ? Alignment.center
+                : AlignmentDirectional.centerStart,
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               mainAxisSize: MainAxisSize.min,
@@ -7999,10 +8644,19 @@ class DetailActionButtonsState extends State<DetailActionButtons> {
       }
     }
 
+    _nodeByAction = nodeByAction;
+    final refocus = nodeByAction[focusedAction];
+    if (refocus != null && !identical(refocus, focused)) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted && refocus.context?.mounted == true) refocus.requestFocus();
+      });
+    }
+
     // Under the row rather than in it, so a bar never takes a focus slot. The
     // row is left exactly as it was when nothing is downloading, since a Column
     // around it would re-align it.
-    final downloads = seerrItemDownloads(viewModel);
+    // Frost shows them in its own status line.
+    final downloads = widget.frosted ? null : seerrItemDownloads(viewModel);
     final withDownloads = downloads == null
         ? rowContent
         : Column(
@@ -8306,11 +8960,15 @@ class DetailActionButtonsState extends State<DetailActionButtons> {
     AggregatedItem item,
   ) async {
     final l10n = AppLocalizations.of(context);
-    final confirmed = await _showDeleteConfirmationDialog(
-      context,
-      title: l10n.deleteItem,
-      message: l10n.deleteConfirmMessage(item.name),
-    );
+    final confirmed =
+        await _confirmSharedRecordingDelete(context, item) ??
+        (context.mounted
+            ? await _showDeleteConfirmationDialog(
+                context,
+                title: l10n.deleteItem,
+                message: l10n.deleteConfirmMessage(item.name),
+              )
+            : false);
     if (!confirmed) return;
 
     appRouter.go(Destinations.home);
@@ -8443,12 +9101,15 @@ class DetailActionButtonsState extends State<DetailActionButtons> {
     );
   }
 
-  /// On Silo the host picks what a Watch Party watches; anyone else can open
-  /// a party by picking.
+  /// On Silo and Moonbase the host picks what a watch party watches, and
+  /// anyone else can open a party by picking. A Jellyfin user who starts
+  /// SyncPlay groups picks through SyncPlay instead.
   bool _canPickForWatchParty() {
     try {
       final party = GetIt.instance<SiloWatchPartyManager>();
-      if (party.activeSiloClient == null) return false;
+      final moonbase =
+          party.isMoonbase || (party.moonbaseAvailable && !startsSyncPlay());
+      if (party.activeSiloClient == null && !moonbase) return false;
       return party.room?.isHost ?? true;
     } catch (_) {
       return false;
@@ -9279,14 +9940,22 @@ class DetailActionButtonsState extends State<DetailActionButtons> {
 
   /// Resolves where a mixed video queue should start playing. Resumes an item
   /// left partway through, otherwise the first unwatched one, and the top when
-  /// everything is watched or nothing has been started.
-  static (int, Duration) _resolveQueueResumeStart(List<AggregatedItem> items) {
+  /// everything is watched or nothing has been started. With [resumeRewatch], a
+  /// watched queue with an item being rewatched resumes that item.
+  static (int, Duration) _resolveQueueResumeStart(
+    List<AggregatedItem> items, {
+    bool resumeRewatch = false,
+  }) {
     final allWatched = items.every((e) => e.isPlayed);
     final allUnwatched = items.every(
       (e) =>
           !e.isPlayed &&
           (e.playbackPosition == null || e.playbackPosition == Duration.zero),
     );
+    final rewatch = allWatched && resumeRewatch ? latestRewatch(items) : null;
+    if (rewatch != null) {
+      return (items.indexOf(rewatch), rewatch.playbackPosition!);
+    }
     if (allWatched || allUnwatched) return (0, Duration.zero);
 
     final resumeIndex = items.indexWhere(
@@ -9334,6 +10003,13 @@ class DetailActionButtonsState extends State<DetailActionButtons> {
     }
 
     if (Destinations.isLiveTvChannelType(item.type)) {
+      final timerId = (item.rawData['CurrentProgram'] as Map?)?['TimerId'];
+      if (timerId != null &&
+          await offerRecordingFromStart(context, timerId: timerId.toString()) !=
+              false) {
+        return;
+      }
+      if (!context.mounted) return;
       await context.push(Destinations.liveTvChannel(item.id));
       return;
     }
@@ -9386,16 +10062,32 @@ class DetailActionButtonsState extends State<DetailActionButtons> {
             const episodeQueueFields = 'Overview,RunTimeTicks,UserData';
 
             final client = _clientForItem(item);
-            final data = await client.itemsApi.getEpisodes(
-              item.id,
-              fields: episodeQueueFields,
-            );
-            final allEpisodes = _mapRawItemsForServer(
-              data['Items'],
-              item.serverId,
-            ).where(isEligibleNextEpisodeCandidate).toList();
+            final ws = watchStateOf(item);
+            final isFullyWatched = ws.isFullyWatched;
+            final isFullyUnwatched = ws.isFullyUnwatched;
 
-            if (allEpisodes.isEmpty) {
+            // An unwatched Next Up is the episode to play. The whole series
+            // list is only needed to find a special's season, so skip it.
+            final shownNextUp = viewModel.nextUp;
+            final knownNextUp =
+                !isFullyWatched &&
+                    !isFullyUnwatched &&
+                    shownNextUp != null &&
+                    !shownNextUp.isPlayed &&
+                    !isSpecialEpisode(shownNextUp)
+                ? shownNextUp
+                : null;
+            final allEpisodes = knownNextUp != null
+                ? <AggregatedItem>[]
+                : _mapRawItemsForServer(
+                    (await client.itemsApi.getEpisodes(
+                      item.id,
+                      fields: episodeQueueFields,
+                    ))['Items'],
+                    item.serverId,
+                  ).where(isEligibleNextEpisodeCandidate).toList();
+
+            if (knownNextUp == null && allEpisodes.isEmpty) {
               if (context.mounted) {
                 ScaffoldMessenger.of(context).showSnackBar(
                   SnackBar(
@@ -9408,12 +10100,17 @@ class DetailActionButtonsState extends State<DetailActionButtons> {
               throw PlaybackStartupRecoveryAbortedException();
             }
 
-            final ws = watchStateOf(item);
-            final isFullyWatched = ws.isFullyWatched;
-            final isFullyUnwatched = ws.isFullyUnwatched;
-
+            // Resuming a watched run carries on with an episode being
+            // rewatched instead of starting over.
+            final rewatch = isFullyWatched && resume
+                ? latestRewatch(allEpisodes)
+                : null;
             AggregatedItem targetEpisode;
-            if (isFullyWatched || isFullyUnwatched) {
+            if (knownNextUp != null) {
+              targetEpisode = knownNextUp;
+            } else if (rewatch != null) {
+              targetEpisode = rewatch;
+            } else if (isFullyWatched || isFullyUnwatched) {
               targetEpisode = allEpisodes.firstWhere(
                 (e) => e.parentIndexNumber == 1 && e.indexNumber == 1,
                 orElse: () => allEpisodes.first,
@@ -9421,9 +10118,24 @@ class DetailActionButtonsState extends State<DetailActionButtons> {
             } else {
               // Next Up arrives on its own future, so fall back to whatever is part
               // way through. First unwatched can sit behind the user, since a
-              // skipped episode or a special counts as unwatched.
+              // skipped episode or a special counts as unwatched. A Next Up
+              // marked played is stale until its refetch lands, so go on from
+              // the first unwatched episode after it.
+              final shownNextUp = viewModel.nextUp;
+              var nextUp = shownNextUp;
+              if (shownNextUp != null && shownNextUp.isPlayed) {
+                final at = allEpisodes.indexWhere(
+                  (e) => e.id == shownNextUp.id,
+                );
+                nextUp = at < 0
+                    ? null
+                    : allEpisodes
+                          .skip(at + 1)
+                          .where((e) => !e.isPlayed)
+                          .firstOrNull;
+              }
               targetEpisode =
-                  viewModel.nextUp ??
+                  nextUp ??
                   allEpisodes.firstWhere(
                     (e) => !e.isPlayed && (e.playedPercentage ?? 0) > 0,
                     orElse: () => allEpisodes.firstWhere(
@@ -9457,7 +10169,8 @@ class DetailActionButtonsState extends State<DetailActionButtons> {
               queueEpisodes,
               startIndex: idx,
             );
-            final startPosition = resume
+            final startPosition =
+                resume && (rewatch != null || !isFullyWatched)
                 ? (selectedEpisode.playbackPosition ?? Duration.zero)
                 : Duration.zero;
 
@@ -9766,6 +10479,7 @@ class DetailActionButtonsState extends State<DetailActionButtons> {
 
             final (startIndex, startPosition) = _resolveQueueResumeStart(
               playableQueue,
+              resumeRewatch: resume,
             );
 
             ensureLaunchStillWanted(launchSession);
@@ -10788,6 +11502,114 @@ class DetailActionButtonsState extends State<DetailActionButtons> {
       widget.onSelectedMediaSourceChanged(id);
     }
   }
+
+  /// The arrangement is the user's own, and it can't speak for what this
+  /// device allows, which is what isOffered is for. Kids Mode hands the
+  /// screen to someone else entirely, so it offers its own fixed set rather
+  /// than whatever the parent switched off for themselves.
+  bool Function(DetailButton) _buttonVisibility() {
+    final prefs = GetIt.instance<UserPreferences>();
+    final hidden = prefs.get(UserPreferences.kidsModeEnabled)
+        ? const <String>{}
+        : detailButtonLayout.hidden(prefs);
+    return (button) =>
+        button.isOffered && (!button.canHide || !hidden.contains(button.id));
+  }
+
+  /// The audio, subtitle and version pickers with what each is set to, for a
+  /// style that draws them away from the button row. A picker with nothing to
+  /// choose between is left out, the same as its button would be.
+  List<DetailTrackChoice> trackChoices(AppLocalizations l10n) {
+    final item = viewModel.item;
+    if (item == null || viewModel.isSeerrOnly) return const [];
+    const videoTypes = {'Movie', 'Episode', 'Video', 'MusicVideo'};
+    if (!videoTypes.contains(item.type)) return const [];
+
+    final source = selectedMediaSourceForItem(
+      item,
+      widget.selectedMediaSourceId,
+    );
+    final streams = _streamsForTrackSelectors(item, source);
+    final audio = streams.where((s) => s['Type'] == 'Audio').toList();
+    final subtitles = streams.where((s) => s['Type'] == 'Subtitle').toList();
+    final shows = _buttonVisibility();
+    String nameOf(Map<String, dynamic> stream) =>
+        stream['DisplayTitle'] as String? ??
+        stream['Language'] as String? ??
+        l10n.unknown;
+    Map<String, dynamic>? byIndex(List<Map<String, dynamic>> list, int? i) {
+      for (final s in list) {
+        if (s['Index'] == i) return s;
+      }
+      return null;
+    }
+
+    final choices = <DetailTrackChoice>[];
+    if (audio.length > 1 && shows(DetailButton.audio)) {
+      final current =
+          byIndex(audio, _effectiveAudioStreamIndex(audio)) ?? audio.first;
+      choices.add(DetailTrackChoice(DetailButton.audio, nameOf(current)));
+    }
+    if ((subtitles.isNotEmpty || _canDownloadRemoteSubtitles(item)) &&
+        shows(DetailButton.subtitles)) {
+      final current = byIndex(
+        subtitles,
+        _effectiveSubtitleStreamIndex(subtitles, audio),
+      );
+      choices.add(
+        DetailTrackChoice(
+          DetailButton.subtitles,
+          current == null ? l10n.none : nameOf(current),
+        ),
+      );
+    }
+    if (item.mediaSources.length > 1 && shows(DetailButton.version)) {
+      final current = source ?? item.mediaSources.first;
+      choices.add(
+        DetailTrackChoice(
+          DetailButton.version,
+          current['Name'] as String? ?? l10n.versionNumber(1),
+        ),
+      );
+    }
+    return choices;
+  }
+
+  /// Opens the picker a [trackChoices] entry stands for.
+  void openTrackPicker(DetailButton kind) {
+    final item = viewModel.item;
+    if (item == null) return;
+    switch (kind) {
+      case DetailButton.audio:
+        final source = selectedMediaSourceForItem(
+          item,
+          widget.selectedMediaSourceId,
+        );
+        _showAudioSelector(
+          context,
+          _streamsForTrackSelectors(
+            item,
+            source,
+          ).where((s) => s['Type'] == 'Audio').toList(),
+        );
+      case DetailButton.subtitles:
+        _openSubtitleSelector(context, item);
+      case DetailButton.version:
+        _showVersionSelector(context, item.mediaSources);
+      default:
+        break;
+    }
+  }
+}
+
+/// One picker from [DetailActionButtonsState.trackChoices]: which it is, and
+/// the track or version it's set to.
+@immutable
+class DetailTrackChoice {
+  final DetailButton kind;
+  final String current;
+
+  const DetailTrackChoice(this.kind, this.current);
 }
 
 Map<String, dynamic>? selectedMediaSourceForItem(
@@ -11027,6 +11849,20 @@ Future<bool> _anyItemHasCompletedDownload(
   return false;
 }
 
+/// Only a playlist with no backdrop of its own borrows its first track's art,
+/// so one set through Change Artwork wins.
+@visibleForTesting
+bool usesFirstTrackBackdrop(AggregatedItem item, List<AggregatedItem> tracks) =>
+    item.type == 'Playlist' &&
+    tracks.isNotEmpty &&
+    item.backdropImageTags.isEmpty;
+
+/// A reload after Change Artwork keeps the item's id but brings new image tags,
+/// so the page picks its backdrop again when either changes.
+@visibleForTesting
+String detailBackdropKey(BackgroundService backgrounds, AggregatedItem item) =>
+    '${item.id}|${backgrounds.backdropUrlsFor(item).join('|')}';
+
 /// [queue] with [parts] playing right after [target], or unchanged when the
 /// target isn't the item at [startIndex]. Public for its tests. Every
 /// production caller lives in this file.
@@ -11216,16 +12052,11 @@ String? resolutionFromStreams(List<Map<String, dynamic>> streams) {
   return 'SD';
 }
 
-String? hdrFromStreams(List<Map<String, dynamic>> streams) {
+/// The range badges for the video stream (`DV P8`, `HDR10+`, `SDR`), or none
+/// when there's no video stream or it carries no range at all.
+List<String> hdrBadgesFromStreams(List<Map<String, dynamic>> streams) {
   final video = streams.where((s) => s['Type'] == 'Video').firstOrNull;
-  if (video == null) {
-    return null;
-  }
-  final hdr = video['VideoRangeType'] as String?;
-  if (hdr == null || hdr.isEmpty) {
-    return null;
-  }
-  return hdr.toUpperCase();
+  return video == null ? const [] : videoRangeBadges(video);
 }
 
 String? audioLabelFromStreams(List<Map<String, dynamic>> streams) {
@@ -11260,8 +12091,14 @@ String? codecFromStreams(
   final badges = <String>[];
   final res = resolutionFromStreams(streams) ?? item.videoResolution;
   if (res != null) badges.add(res);
-  final hdr = hdrFromStreams(streams) ?? item.hdrType;
-  if (hdr != null) badges.add(hdr);
+  var hdr = hdrBadgesFromStreams(streams);
+  // The item's own streams are its first version's, so they only stand in for
+  // that one.
+  if (hdr.isEmpty &&
+      selectedMediaSource?['Id'] == item.mediaSources.firstOrNull?['Id']) {
+    hdr = hdrBadgesFromStreams(item.mediaStreams);
+  }
+  badges.addAll(hdr);
   final vcodec =
       codecFromStreams(streams, 'Video') ?? item.videoCodec?.toUpperCase();
   if (vcodec != null) badges.add(vcodec);
@@ -11317,9 +12154,8 @@ bool _showsEpisodeOverview(AggregatedItem episode, UserPreferences prefs) =>
     episode.overview != null &&
     !hidesMediaDescription(
       itemType: episode.type,
-      hideMediaDescription: prefs.get(
-        UserPreferences.hideDetailsMediaDescription,
-      ),
+      prefs: prefs,
+      isSeerr: episode.serverId == 'seerr',
     );
 
 bool _isReadableBookItem(AggregatedItem item) {
@@ -11896,8 +12732,12 @@ class _DownloadButtonState extends State<_DownloadButton> {
   /// and a followed series' delete setting.
   static Widget? _keepDownloadedRow(AggregatedItem item) {
     final prefs = GetIt.instance<UserPreferences>();
+    final removeWatchedHours = prefs.get(
+      UserPreferences.downloadRemoveWatchedAfterHours,
+    );
     final removeWatched =
-        prefs.get(UserPreferences.downloadRemoveWatchedAfterHours) >= 0;
+        removeWatchedHours >= 0 ||
+        removeWatchedHours == UserPreferences.removeWatchedAsk;
     final autoDownloads = GetIt.instance.isRegistered<AutoDownloadService>();
     final episodeRules =
         autoDownloads &&
@@ -12436,6 +13276,7 @@ class _DeleteDownloadButtonState extends State<_DeleteDownloadButton> {
 
 class _PersonalRatingActionIcon extends StatelessWidget {
   final PersonalRatingStyle style;
+  final int intervals;
   final double? rating;
   final bool? likes;
   final double size;
@@ -12443,6 +13284,7 @@ class _PersonalRatingActionIcon extends StatelessWidget {
 
   const _PersonalRatingActionIcon({
     required this.style,
+    required this.intervals,
     required this.rating,
     required this.likes,
     required this.size,
@@ -12472,9 +13314,11 @@ class _PersonalRatingActionIcon extends StatelessWidget {
           Text(
             rating == null
                 ? '–'
-                : rating == rating!.roundToDouble()
-                ? rating!.toInt().toString()
-                : rating!.toString(),
+                : formatPersonalRatingBadge(
+                    rating!,
+                    PersonalRatingStyle.numeric,
+                    intervals,
+                  ),
             style: TextStyle(
               color: color,
               fontWeight: FontWeight.w800,
@@ -12550,6 +13394,196 @@ class _StarFillIcon extends StatelessWidget {
   }
 }
 
+class _FrostedButtonFace extends StatefulWidget {
+  final String label;
+  final IconData? icon;
+  final Widget Function(double size, Color color)? iconBuilder;
+  final bool isPrimary;
+  final bool isActive;
+  final Color? activeColor;
+  final bool focused;
+
+  /// A phone has no focus to show the label for, and less room.
+  final bool compact;
+
+  /// Play takes its own row, with the circles under it.
+  final bool fill;
+
+  const _FrostedButtonFace({
+    required this.label,
+    required this.icon,
+    required this.iconBuilder,
+    required this.isPrimary,
+    required this.isActive,
+    required this.activeColor,
+    required this.focused,
+    required this.compact,
+    required this.fill,
+  });
+
+  @override
+  State<_FrostedButtonFace> createState() => _FrostedButtonFaceState();
+}
+
+class _FrostedButtonFaceState extends State<_FrostedButtonFace> {
+  // The label is drawn in the overlay, since the glass under the toolbar
+  // clips anything that reaches past it.
+  final _tip = OverlayPortalController();
+  final _link = LayerLink();
+
+  @override
+  void initState() {
+    super.initState();
+    _tip.show();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    const duration = Duration(milliseconds: 180);
+    final focused = widget.focused;
+    final compact = widget.compact;
+    final size = compact ? 46.0 : 60.0;
+
+    if (widget.isPrimary) {
+      // Filled in the accent until it has focus. The circles beside it have
+      // no fill of their own to match, so Play keeps one on the glass.
+      final ink = focused
+          ? AppColorScheme.onButtonFocused
+          : AppColorScheme.onAccent;
+      return AnimatedScale(
+        scale: focused ? 1.06 : 1,
+        duration: duration,
+        child: AnimatedContainer(
+          duration: duration,
+          height: compact ? 48 : size,
+          width: widget.fill ? double.infinity : null,
+          constraints: BoxConstraints(minWidth: compact ? 140 : 200),
+          padding: EdgeInsets.symmetric(horizontal: compact ? 20 : 28),
+          decoration: BoxDecoration(
+            color: focused
+                ? AppColorScheme.buttonFocused
+                : AppColorScheme.accent,
+            borderRadius: AppRadius.circular(size / 2),
+            boxShadow: [
+              if (focused)
+                BoxShadow(
+                  color: AppColorScheme.buttonFocused.withValues(alpha: 0.3),
+                  spreadRadius: 4,
+                ),
+            ],
+          ),
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            mainAxisAlignment: MainAxisAlignment.center,
+            children: [
+              AdaptiveIcon(
+                widget.icon ?? Icons.play_arrow,
+                color: ink,
+                size: 22,
+              ),
+              const SizedBox(width: 8),
+              // Capped rather than flexible, so the toolbar can measure it.
+              ConstrainedBox(
+                constraints: const BoxConstraints(maxWidth: 300),
+                child: Text(
+                  widget.label,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    color: ink,
+                    fontSize: compact ? 17 : 19,
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ),
+      );
+    }
+
+    final Color color;
+    if (widget.isActive && widget.icon == Icons.favorite) {
+      color = const Color(0xFFFF375F);
+    } else if (widget.isActive) {
+      color = widget.activeColor ?? AppColorScheme.accent;
+    } else {
+      color = AppColorScheme.onButtonNormal;
+    }
+    final face = AnimatedScale(
+      scale: focused ? 1.12 : 1,
+      duration: duration,
+      child: AnimatedContainer(
+        duration: duration,
+        width: size,
+        height: size,
+        decoration: BoxDecoration(
+          shape: BoxShape.circle,
+          color: AppColorScheme.buttonFocused.withValues(
+            alpha: focused ? 0.32 : 0,
+          ),
+        ),
+        child: Center(
+          child: widget.iconBuilder != null
+              ? widget.iconBuilder!(30, color)
+              : AdaptiveIcon(
+                  widget.icon!,
+                  color: color,
+                  size: compact ? 22 : 25,
+                ),
+        ),
+      ),
+    );
+    if (compact) return face;
+
+    return OverlayPortal(
+      controller: _tip,
+      overlayChildBuilder: (context) => Align(
+        alignment: Alignment.topLeft,
+        child: CompositedTransformFollower(
+          link: _link,
+          showWhenUnlinked: false,
+          targetAnchor: Alignment.topCenter,
+          followerAnchor: Alignment.bottomCenter,
+          offset: const Offset(0, -16),
+          child: IgnorePointer(
+            child: AnimatedOpacity(
+              opacity: focused ? 1 : 0,
+              duration: duration,
+              child: Container(
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 14,
+                  vertical: 7,
+                ),
+                decoration: BoxDecoration(
+                  color: AppColorScheme.surface.withValues(alpha: 0.95),
+                  borderRadius: AppRadius.circular(16),
+                  boxShadow: const [
+                    BoxShadow(
+                      color: Color(0x59000000),
+                      blurRadius: 20,
+                      offset: Offset(0, 8),
+                    ),
+                  ],
+                ),
+                child: Text(
+                  widget.label,
+                  style: TextStyle(
+                    color: AppColorScheme.onSurface,
+                    fontSize: 14,
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ),
+      ),
+      child: CompositedTransformTarget(link: _link, child: face),
+    );
+  }
+}
+
 class _DetailActionButton extends StatefulWidget {
   final String label;
   final IconData? icon;
@@ -12610,16 +13644,38 @@ class _DetailActionButtonState extends State<_DetailActionButton>
 
   /// Modern detail style. Phones show every button as a circle with its label
   /// underneath, except portrait Play, which spans the width as a pill. Larger
-  /// screens show circles that grow their label while focused or hovered.
+  /// screens show circles that grow their label while focused, and show it in
+  /// a tooltip while hovered.
   Widget _buildModernChild(
     BuildContext context, {
     required bool isMobile,
     required bool showHighlight,
+    required bool focusShown,
     required Color focusColor,
     required Color iconColor,
     required Color labelColor,
   }) {
-    final isExpanded = showHighlight;
+    final host = context.findAncestorWidgetOfExactType<DetailActionButtons>();
+    if (host?.frosted ?? false) {
+      return _FrostedButtonFace(
+        label: widget.label,
+        icon: widget.icon,
+        iconBuilder: widget.iconBuilder,
+        isPrimary: widget.isPrimary,
+        isActive: widget.isActive,
+        activeColor: widget.activeColor,
+        focused: showHighlight,
+        compact: isMobile,
+        fill: host!.fullWidthPrimary,
+      );
+    }
+    final labelUnder = host?.labelsUnderCircles ?? false;
+    // With the circles' labels under them, Play keeps its own in the pill.
+    final labeledPlay = widget.isPrimary && labelUnder;
+    // Only focus grows a circle. A hovered one that no longer fit its line
+    // would wrap to the next, out from under the pointer, then shrink and wrap
+    // back.
+    final isExpanded = labeledPlay || (focusShown && !labelUnder);
     final scale = _modernButtonScale(context);
     final double height = widget.isPrimary
         ? (isMobile ? 50.0 : 54.0 * scale)
@@ -12627,17 +13683,18 @@ class _DetailActionButtonState extends State<_DetailActionButton>
 
     // Portrait spans the primary Play full width (circular secondary actions
     // wrap beneath); landscape keeps it content-width, inline with them.
-    final fullWidth =
-        widget.isPrimary &&
-        (context
-                .findAncestorWidgetOfExactType<DetailActionButtons>()
-                ?.fullWidthPrimary ??
-            false);
+    final fullWidth = widget.isPrimary && (host?.fullWidthPrimary ?? false);
+
+    // Only a compact layout, which has no focus to show, keeps Play filled
+    // with the accent. Everywhere else it looks like the buttons beside it
+    // until it has focus, or a white accent would read as focused next to the
+    // one that is.
+    final accentPrimary = widget.isPrimary && isMobile;
 
     if (fullWidth) {
       final fg = showHighlight
           ? AppColorScheme.onButtonFocused
-          : AppColorScheme.onAccent;
+          : (accentPrimary ? AppColorScheme.onAccent : labelColor);
       final heartColor = (widget.icon == Icons.favorite && widget.isActive)
           ? const Color(0xFFE50914)
           : fg;
@@ -12649,11 +13706,17 @@ class _DetailActionButtonState extends State<_DetailActionButton>
         decoration: BoxDecoration(
           color: showHighlight
               ? AppColorScheme.buttonFocused
-              : AppColorScheme.accent,
+              : (accentPrimary
+                    ? AppColorScheme.accent
+                    : Colors.white.withValues(alpha: 0.06)),
           borderRadius: AppRadius.circular(height / 2),
           border: Border.all(
-            color: showHighlight ? focusColor : Colors.transparent,
-            width: 3,
+            color: showHighlight
+                ? focusColor
+                : (accentPrimary
+                      ? Colors.transparent
+                      : AppColorScheme.onSurface.withValues(alpha: 0.35)),
+            width: showHighlight || accentPrimary ? 3 : 1.5,
           ),
         ),
         child: Row(
@@ -12682,10 +13745,6 @@ class _DetailActionButtonState extends State<_DetailActionButton>
       );
       return SizedBox(width: double.infinity, child: pillInner);
     }
-
-    // Only a compact layout keeps Play filled with the accent. Everywhere else
-    // it looks like the buttons beside it until it has focus.
-    final accentPrimary = widget.isPrimary && isMobile;
 
     final containerColor = showHighlight
         ? AppColorScheme.buttonFocused
@@ -12766,7 +13825,11 @@ class _DetailActionButtonState extends State<_DetailActionButton>
     }
 
     final double minWidth = height;
-    final double maxWidth = isExpanded ? 200.0 * scale : height;
+    // A labeled Play keeps its label all the time, so it gets the room for
+    // one like "Resume from 1h 12m" without scrolling it.
+    final double maxWidth = isExpanded
+        ? (labeledPlay ? 280.0 : 200.0) * scale
+        : height;
     final double maxLabelWidth =
         (maxWidth -
                 (isExpanded ? 22.0 * scale : 0.0) -
@@ -12775,7 +13838,7 @@ class _DetailActionButtonState extends State<_DetailActionButton>
                 6.0 * scale)
             .clamp(0.0, maxWidth);
 
-    return AnimatedContainer(
+    final circle = AnimatedContainer(
       duration: const Duration(milliseconds: 150),
       curve: Curves.easeOut,
       height: height,
@@ -12832,6 +13895,47 @@ class _DetailActionButtonState extends State<_DetailActionButton>
           ),
         ),
       ),
+    );
+    // The tooltip stays while focused, since taking it away would rebuild the
+    // circle and skip its grow animation.
+    if (!labelUnder) {
+      return widget.label.isEmpty
+          ? circle
+          : Tooltip(
+              message: widget.label,
+              triggerMode: TooltipTriggerMode.manual,
+              child: circle,
+            );
+    }
+
+    // The label's space is kept even with nothing in it, so the row doesn't
+    // shift as focus moves along it. A long label stays centered under its
+    // circle.
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        circle,
+        SizedBox(height: 6 * scale),
+        SizedBox(
+          width: height,
+          height: 16 * scale,
+          child: OverflowBox(
+            maxWidth: 160 * scale,
+            child: Text(
+              showHighlight && !labeledPlay ? widget.label : '',
+              maxLines: 1,
+              softWrap: false,
+              overflow: TextOverflow.ellipsis,
+              textAlign: TextAlign.center,
+              style: Theme.of(context).textTheme.labelMedium?.copyWith(
+                color: AppColorScheme.onBackground,
+                fontWeight: FontWeight.w600,
+                height: 1.1,
+              ),
+            ),
+          ),
+        ),
+      ],
     );
   }
 
@@ -12917,9 +14021,11 @@ class _DetailActionButtonState extends State<_DetailActionButton>
     final nodeHasFocus = widget.focusNode?.hasFocus ?? false;
     // Focus only shows while the keys are driving, or the Play button that
     // takes focus on arrival would stay lit beside whatever the mouse hovers.
-    final showHighlight =
-        hovered ||
-        InputModeTracker.showFocusVisuals(context, focused || nodeHasFocus);
+    final focusShown = InputModeTracker.showFocusVisuals(
+      context,
+      focused || nodeHasFocus,
+    );
+    final showHighlight = hovered || focusShown;
     final modern =
         context
             .findAncestorWidgetOfExactType<DetailActionButtons>()
@@ -13041,6 +14147,7 @@ class _DetailActionButtonState extends State<_DetailActionButton>
                   context,
                   isMobile: isMobile,
                   showHighlight: showHighlight,
+                  focusShown: focusShown,
                   focusColor: focusColor,
                   iconColor: iconColor,
                   labelColor: labelColor,
@@ -13578,6 +14685,7 @@ class DetailSimilarRow extends StatelessWidget {
           final isSeerrItem =
               item.id.startsWith('tmdb:') || item.serverId == 'seerr';
           return MediaCard(
+            posterBadgeItemId: isSeerrItem ? null : item.id,
             title: item.name,
             titleColor: isNeon ? AppColorScheme.accent : null,
             imageUrl: item.primaryImageTag != null
@@ -13709,6 +14817,7 @@ class DetailFeaturesRow extends StatelessWidget {
         itemBuilder: (context, index) {
           final item = items[index];
           return MediaCard(
+            posterBadgeItemId: item.id,
             title: item.name,
             subtitle: item.subtitle,
             titleColor: isNeon ? AppColorScheme.onSurface : null,
@@ -14021,6 +15130,11 @@ class _ChapterListCardState extends State<_ChapterListCard>
   }
 }
 
+/// A group's share of the width, from the length of its names. The floor keeps
+/// a single name on one line.
+int detailGroupWeight(Iterable<String> names) =>
+    names.fold(0, (sum, name) => sum + name.length).clamp(20, 60);
+
 class _MetadataItem {
   final String name;
   final String? id;
@@ -14255,6 +15369,10 @@ class DetailMetadataSection extends StatefulWidget {
   final FocusNode? downTarget;
   final KeyEventResult Function(FocusNode? target)? onRequestFocus;
 
+  /// Gives each group a share of the width by how much it has to say, so a
+  /// long list of studios sits side by side rather than one to a line.
+  final bool weighByText;
+
   const DetailMetadataSection({
     required this.viewModel,
     this.showCrew = true,
@@ -14263,6 +15381,7 @@ class DetailMetadataSection extends StatefulWidget {
     this.upTarget,
     this.downTarget,
     this.onRequestFocus,
+    this.weighByText = false,
   });
 
   @override
@@ -14369,7 +15488,9 @@ class DetailMetadataSectionState extends State<DetailMetadataSection> {
               name: name,
               id: id,
               onTap: name.isNotEmpty
-                  ? () => context.push(Destinations.studio(name))
+                  ? () => context.push(
+                      Destinations.studio(name, serverId: serverId),
+                    )
                   : null,
             );
           }).toList(),
@@ -14530,6 +15651,9 @@ class DetailMetadataSectionState extends State<DetailMetadataSection> {
                   final groupIndex = e.key;
                   final group = e.value;
                   return Expanded(
+                    flex: widget.weighByText
+                        ? detailGroupWeight(group.items.map((i) => i.name))
+                        : 1,
                     child: Row(
                       children: [
                         if (groupIndex > 0)
@@ -14780,11 +15904,12 @@ class DetailSeasonsRow extends StatelessWidget {
             SizedBox(width: isMobile ? 8 : 12 * desktopScale),
         itemBuilder: (context, index) {
           final season = seasons[index];
-          final showAvailabilityBadges =
-              prefs.get(UserPreferences.showSeerrAvailabilityBadges);
           final seerrStatus = seerrSeasonStatus?[season.indexNumber];
-          final hasSeerrDot =
-              showAvailabilityBadges && SeerrMediaStatus.hasDot(seerrStatus);
+          final seerrStyle = SeerrMediaStatus.hasDot(seerrStatus)
+              ? seerrBadgeStyle(prefs)
+              : null;
+          final hasSeerrDot = seerrStyle == SeerrBadgeStyle.badge;
+          final hasSeerrBanner = seerrStyle == SeerrBadgeStyle.banner;
           return MediaCard(
             title: season.name,
             subtitle: _progressText(season),
@@ -14795,6 +15920,9 @@ class DetailSeasonsRow extends StatelessWidget {
             imageUrl: _seasonImageUrl(season, isMobile: isMobile),
             width: cardWidth,
             aspectRatio: 2 / 3,
+            // The card draws a banner itself, while its own dot would take the
+            // watched corner, so the dot goes top left here.
+            seerrStatus: hasSeerrBanner ? seerrStatus : null,
             overlayOccupiesTopLeft: hasSeerrDot,
             imageOverlays: [
               if (hasSeerrDot)
@@ -14803,17 +15931,44 @@ class DetailSeasonsRow extends StatelessWidget {
                   left: 6,
                   child: SeerrStatusDot(status: seerrStatus, size: 18),
                 ),
-              // Top left, dropped below the Seerr dot when there is one so the two stack
-              // rather than overlap.
+              // Top left, dropped below the Seerr dot or banner when there is one so
+              // the two stack rather than overlap.
               Positioned(
-                top: hasSeerrDot ? 30 : 6,
+                top: hasSeerrDot
+                    ? 30
+                    : (hasSeerrBanner ? kSeerrStatusBannerHeight : 0) + 6,
                 left: 6,
-                child: AnimeSeasonAudioBadge(
-                  seriesId: season.seriesId,
-                  seasonId: season.id,
-                  scale: 0.85,
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    AnimeSeasonAudioBadge(
+                      seriesId: season.seriesId,
+                      seasonId: season.id,
+                      scale: 0.85,
+                    ),
+                    // A Seerr-only season isn't in the library, so it has no labels.
+                    if (onSeasonTap == null)
+                      PosterBadges(
+                        itemId: season.id,
+                        scale: 0.85,
+                        padding: const EdgeInsets.only(top: 4),
+                      ),
+                  ],
                 ),
               ),
+              // The other corners, clear of the Seerr banner and the watched badge.
+              if (onSeasonTap == null)
+                Positioned.fill(
+                  child: PosterBadgeCorners(
+                    itemId: season.id,
+                    scale: 0.85,
+                    top: (hasSeerrBanner ? kSeerrStatusBannerHeight : 0) +
+                        (season.isPlayed || (season.unplayedItemCount ?? 0) > 0
+                            ? 34
+                            : 6),
+                  ),
+                ),
             ],
             focusColor: isNeon
                 ? AppColorScheme.accent
@@ -14843,6 +15998,11 @@ class DetailSeasonsRow extends StatelessWidget {
   }
 
   String? _seasonImageUrl(AggregatedItem season, {required bool isMobile}) {
+    // A season only Seerr knows of has no server artwork, just its TMDB poster.
+    if (season.serverId == 'seerr') {
+      final path = season.rawData['PosterPath'] as String?;
+      return path == null || path.isEmpty ? null : '$seerrPosterBase$path';
+    }
     final desktopScale = _desktopUiScale(prefs: prefs);
     final primaryHeight = isMobile ? 300 : (400 * desktopScale).round();
     final secondaryWidth = isMobile ? 200 : (260 * desktopScale).round();
@@ -14901,6 +16061,9 @@ class _EpisodesRow extends StatelessWidget {
   final ImageApi imageApi;
   final ScrollController? scrollController;
   final FocusNode? firstItemFocusNode;
+
+  /// The card that takes [firstItemFocusNode], so the row is entered there.
+  final int focusIndex;
   final KeyEventResult Function(int index, KeyEvent event)? onItemKeyEvent;
   final VoidCallback? onChanged;
 
@@ -14914,10 +16077,28 @@ class _EpisodesRow extends StatelessWidget {
     required this.imageApi,
     this.scrollController,
     this.firstItemFocusNode,
+    this.focusIndex = 0,
     this.onItemKeyEvent,
     this.onChanged,
     this.contextSeasonId,
   });
+
+  static const _compactCardWidth = 180.0;
+  static const _cardWidth = 220.0;
+  static const _compactGap = 8.0;
+  static const _gap = 12.0;
+
+  static double cardWidth({required bool isMobile}) =>
+      isMobile ? _compactCardWidth : _cardWidth * _desktopUiScale();
+
+  static double gap({required bool isMobile}) =>
+      isMobile ? _compactGap : _gap * _desktopUiScale();
+
+  /// One card and the gap after it, as [build] lays them out.
+  static double strideFor(BuildContext context) {
+    final isMobile = _isCompact(context);
+    return cardWidth(isMobile: isMobile) + gap(isMobile: isMobile);
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -14943,7 +16124,7 @@ class _EpisodesRow extends StatelessWidget {
         padding: const EdgeInsets.only(top: _kDetailRowTopInset),
         itemCount: episodes.length,
         separatorBuilder: (_, _) =>
-            SizedBox(width: isMobile ? 8 : 12 * desktopScale),
+            SizedBox(width: gap(isMobile: isMobile)),
         itemBuilder: (context, index) {
           final ep = episodes[index];
           final isCurrent = ep.id == currentEpisodeId;
@@ -14952,7 +16133,9 @@ class _EpisodesRow extends StatelessWidget {
             isCurrent: isCurrent,
             imageApi: imageApi,
             isMobile: isMobile,
-            focusNode: index == 0 ? firstItemFocusNode : null,
+            focusNode: index == focusIndex.clamp(0, episodes.length - 1)
+                ? firstItemFocusNode
+                : null,
             onKeyEvent: onItemKeyEvent == null
                 ? null
                 : (event) => onItemKeyEvent!(index, event),
@@ -15081,7 +16264,7 @@ class _EpisodeListCardState extends State<_EpisodeListCard>
           onLongPress: _handleLongPress,
           onSecondaryTap: _handleLongPress,
           child: Container(
-            width: widget.isMobile ? 180.0 : 220.0 * desktopScale,
+            width: _EpisodesRow.cardWidth(isMobile: widget.isMobile),
             decoration: BoxDecoration(borderRadius: AppRadius.circular(8)),
             clipBehavior: Clip.antiAlias,
             child: Stack(
@@ -15131,6 +16314,21 @@ class _EpisodeListCardState extends State<_EpisodeListCard>
                                 size: 18,
                               ),
                             ),
+                          Positioned(
+                            top: 6,
+                            left: 6,
+                            child: PosterBadges(itemId: ep.id, scale: 0.8),
+                          ),
+                          Positioned.fill(
+                            child: PosterBadgeCorners(
+                              itemId: ep.id,
+                              scale: 0.8,
+                              top: ep.isPlayed && (ep.playedPercentage ?? 0) == 0
+                                  ? 30
+                                  : 6,
+                              bottom: (ep.playedPercentage ?? 0) > 0 ? 12 : 6,
+                            ),
+                          ),
                         ],
                       ),
                     ),
@@ -15374,6 +16572,18 @@ class DetailNextUpCardState extends State<DetailNextUpCard>
                               _EpisodeProgressBar(
                                 percentage: episode.playedPercentage!,
                               ),
+                            Positioned(
+                              top: 6,
+                              left: 6,
+                              child: PosterBadges(itemId: episode.id, scale: 0.8),
+                            ),
+                            Positioned.fill(
+                              child: PosterBadgeCorners(
+                                itemId: episode.id,
+                                scale: 0.8,
+                                bottom: (episode.playedPercentage ?? 0) > 0 ? 12 : 6,
+                              ),
+                            ),
                           ],
                         ),
                       ),
@@ -15641,16 +16851,35 @@ class DetailEpisodeCardState extends State<DetailEpisodeCard>
                                   percentage: episode.playedPercentage!,
                                 ),
                               // Top left, opposite the played tick and above the progress
-                              // bar. Draws only when the server picked this placement.
+                              // bar. The anime pill draws only when the server picked this
+                              // placement, and pads itself only when it does.
                               Positioned(
                                 top: 6,
                                 left: 6,
-                                child: AnimeMarkerBadge(
-                                  seriesId: episode.seriesId,
-                                  episodeId: episode.id,
+                                child: Column(
+                                  mainAxisSize: MainAxisSize.min,
+                                  crossAxisAlignment: CrossAxisAlignment.start,
+                                  children: [
+                                    AnimeMarkerBadge(
+                                      seriesId: episode.seriesId,
+                                      episodeId: episode.id,
+                                      scale: 0.8,
+                                      slot: AnimeMarkerPlacement.thumbnail,
+                                      filled: true,
+                                      padding: const EdgeInsets.only(bottom: 4),
+                                    ),
+                                    PosterBadges(itemId: episode.id, scale: 0.8),
+                                  ],
+                                ),
+                              ),
+                              Positioned.fill(
+                                child: PosterBadgeCorners(
+                                  itemId: episode.id,
                                   scale: 0.8,
-                                  slot: AnimeMarkerPlacement.thumbnail,
-                                  filled: true,
+                                  top: episode.isPlayed ? 30 : 6,
+                                  bottom: (episode.playedPercentage ?? 0) > 0
+                                      ? 12
+                                      : 6,
                                 ),
                               ),
                               if (episode.isPlayed)
@@ -16432,6 +17661,7 @@ class FilmographyRow extends StatelessWidget {
           }
 
           return MediaCard(
+            posterBadgeItemId: item.id,
             title: title,
             subtitle: subtitle,
             imageUrl: item.primaryImageTag != null
@@ -16474,12 +17704,17 @@ class SeerrAppearancesRow extends StatelessWidget {
   final FocusNode? firstFocusNode;
   final KeyEventResult Function(int index, KeyEvent event)? onItemKeyEvent;
 
+  /// Sizes the posters to match a row beside it rather than the Home poster
+  /// size.
+  final double? customCardWidth;
+
   const SeerrAppearancesRow({
     required this.items,
     required this.prefs,
     this.scrollController,
     this.firstFocusNode,
     this.onItemKeyEvent,
+    this.customCardWidth,
   });
 
   @override
@@ -16494,9 +17729,12 @@ class SeerrAppearancesRow extends StatelessWidget {
         : desktopScale;
     final metadataScale = desktopScale;
     final posterSize = prefs.get(UserPreferences.posterSize).upToExtraLarge;
-    final cardHeight = posterSize.portraitHeight.toDouble() * platformScale;
+    final custom = customCardWidth;
+    final cardHeight = custom != null
+        ? custom * 1.5
+        : posterSize.portraitHeight.toDouble() * platformScale;
 
-    final cardWidth = isMobile ? 120.0 : cardHeight * (2 / 3);
+    final cardWidth = custom ?? (isMobile ? 120.0 : cardHeight * (2 / 3));
     final rowHeight =
         _kDetailRowTopInset +
         (isMobile ? 240.0 : cardHeight + (56 * metadataScale));
@@ -16523,7 +17761,7 @@ class SeerrAppearancesRow extends StatelessWidget {
             title: item.displayTitle,
             subtitle: item.character,
             imageUrl: item.posterPath != null
-                ? 'https://image.tmdb.org/t/p/w342${item.posterPath}'
+                ? seerrImageUrl(seerrPosterBase, item.posterPath!)
                 : null,
             width: cardWidth,
             aspectRatio: 2 / 3,

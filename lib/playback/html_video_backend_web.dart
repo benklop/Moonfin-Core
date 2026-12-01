@@ -11,6 +11,7 @@ import '../preference/user_preferences.dart';
 import 'html_video_backend_profile.dart';
 import 'letterbox_croppers.dart';
 import 'secondary_subtitle_position.dart';
+import 'subtitle_fonts.dart';
 import 'web_subtitle_overlay_web.dart';
 import 'web_secondary_subtitle_url.dart';
 import 'web_subtitle_position.dart';
@@ -27,7 +28,10 @@ extension type _MoonfinHlsBridge._(JSObject _) implements JSObject {
     web.HTMLVideoElement video,
     JSString url,
     JSBoolean forceHls,
+    JSFunction onFatalError,
   );
+
+  external void setToken(JSAny? controller, JSString token);
 
   external void destroy(JSAny? controller);
 }
@@ -39,12 +43,29 @@ class HtmlVideoBackend extends PlayerBackend
     : _viewType = 'moonfin-html-video-${_nextViewId++}' {
     _videoElement = _createVideoElement();
     _videoElement.addEventListener(
+      'error',
+      ((web.Event _) => _onVideoElementError()).toJS,
+    );
+    _videoElement.addEventListener(
       'seeked',
       ((web.Event _) {
         if (_disposed) return;
         // A seek starts a new placement context, unlike a dialogue gap.
         _primaryReferenceCues = const [];
         _positionSecondaryCues();
+      }).toJS,
+    );
+    // Also fires when the browser's own control opens or closes the window.
+    _videoElement.addEventListener(
+      'enterpictureinpicture',
+      ((web.Event _) {
+        if (!_disposed) inPictureInPicture.value = true;
+      }).toJS,
+    );
+    _videoElement.addEventListener(
+      'leavepictureinpicture',
+      ((web.Event _) {
+        if (!_disposed) inPictureInPicture.value = false;
       }).toJS,
     );
     _registerViewFactory();
@@ -59,6 +80,15 @@ class HtmlVideoBackend extends PlayerBackend
   late final web.HTMLVideoElement _videoElement;
   final List<({String url, web.HTMLTrackElement element})> _externalTracks = [];
   JSAny? _hlsController;
+
+  web.AudioContext? _audioContext;
+  web.MediaElementAudioSourceNode? _audioSource;
+  web.AudioNode? _nightModeInput;
+
+  // DynamicsCompressorNode adds 4.145x of its own makeup gain on this curve,
+  // so this brings the total to +10 dB. Its 6 ms lookahead keeps peaks well
+  // under full scale, so it needs no limiter.
+  static const _nightModeMakeup = 0.7628;
 
   WebSubtitleOverlay? _subtitleOverlay;
   bool _primaryUsesOverlay = false;
@@ -97,6 +127,11 @@ class HtmlVideoBackend extends PlayerBackend
   double? _subtitleFontSize;
   int? _subtitleFontWeight;
   double _subtitleVerticalOffset = 0;
+  double _subtitleStrokeScale = 1;
+  int _subtitleShadowColor = 0;
+  double _subtitleShadowOffset = 0;
+  double _subtitleShadowBlur = 0;
+  SubtitleFont? _subtitleFont;
   // Check a fresh cue: assigning an unsupported property merely creates a JS field.
   static final _nativeLineAlignment = web.VTTCue(0, 1, '').has('lineAlign');
   static final _nativePositionAlignment = web.VTTCue(0, 1, '').has('positionAlign');
@@ -395,10 +430,74 @@ class HtmlVideoBackend extends PlayerBackend
     }
 
     try {
-      _hlsController = bridge.attach(_videoElement, url.toJS, forceHls.toJS);
+      final source = _sourceGeneration;
+      _hlsController = bridge.attach(
+        _videoElement,
+        url.toJS,
+        forceHls.toJS,
+        ((JSString type, JSString details, JSNumber status) {
+          if (!_isCurrentSource(source)) return;
+          _onHlsFatalError(type.toDart, details.toDart, status.toDartInt);
+        }).toJS,
+      );
       return _hlsController != null;
     } catch (_) {
       _hlsController = null;
+      return false;
+    }
+  }
+
+  /// A fatal hls.js failure a reconnect can fix is reported for the manager
+  /// to reconnect: no response at all, a refused token, or a gateway or
+  /// overload status that clears up on its own. The rest aren't reported.
+  void _onHlsFatalError(String type, String details, int status) {
+    if (_disposed || type != 'networkError') return;
+    final kind = switch (status) {
+      401 || 403 => 'source_refused',
+      0 || 408 || 429 || 502 || 503 || 504 => 'network',
+      _ => null,
+    };
+    if (kind == null) return;
+    _errorStream.add(<String, dynamic>{
+      'event': 'playerError',
+      'kind': kind,
+      'recoverable': true,
+      'message': 'HLS $details${status > 0 ? ' (HTTP $status)' : ''}',
+    });
+  }
+
+  /// The browser's own player lost its connection to the source. Other
+  /// media errors stay as they were, unreported.
+  void _onVideoElementError() {
+    if (_disposed || _hlsController != null) return;
+    if (!_videoElement.hasAttribute('src')) return;
+    final error = _videoElement.error;
+    if (error == null || error.code != web.MediaError.MEDIA_ERR_NETWORK) return;
+    _errorStream.add(<String, dynamic>{
+      'event': 'playerError',
+      'kind': 'network',
+      'recoverable': true,
+      'message': error.message.isEmpty ? 'Media network error' : error.message,
+    });
+  }
+
+  // hls.js puts the token into every request it makes, so a renewed one
+  // reaches the stream as it plays. The browser's own player keeps the URL
+  // it opened, so it is reopened by the manager instead.
+  @override
+  Future<bool> updateStreamCredentials(StreamCredentials credentials) async {
+    final controller = _hlsController;
+    final bridge = _resolveHlsBridge();
+    final token = Uri.tryParse(
+      credentials.streamUrl,
+    )?.queryParameters['token'];
+    if (controller == null || bridge == null || token == null || token.isEmpty) {
+      return false;
+    }
+    try {
+      bridge.setToken(controller, token.toJS);
+      return true;
+    } catch (_) {
       return false;
     }
   }
@@ -470,6 +569,47 @@ class HtmlVideoBackend extends PlayerBackend
     _videoElement.volume = (_volume / 100).clamp(0.0, 1.0);
   }
 
+  /// The element stays off Web Audio until Night Mode is first turned on.
+  /// Once connected it can't be detached, so turning it off routes it
+  /// straight to the output instead.
+  Future<void> _applyNightMode() async {
+    final on = _prefs.get(UserPreferences.audioNightMode);
+    if (_audioSource == null && !on) return;
+    final context = _audioContext ??= web.AudioContext();
+    if (_audioSource == null) {
+      // A new context reports suspended until it starts rendering, and an
+      // element routed into one that never starts plays silence. Before the
+      // first click on the page the title stays uncompressed instead.
+      if (context.state != 'running') {
+        try {
+          await context.resume().toDart.timeout(
+            const Duration(milliseconds: 500),
+          );
+        } catch (_) {}
+        if (context.state != 'running') return;
+      }
+      _audioSource = context.createMediaElementSource(_videoElement);
+    }
+    final source = _audioSource!;
+    source.disconnect();
+    source.connect(
+      on ? (_nightModeInput ??= _buildNightMode(context)) : context.destination,
+    );
+  }
+
+  static web.AudioNode _buildNightMode(web.AudioContext context) {
+    final compressor = context.createDynamicsCompressor()
+      ..threshold.value = -30
+      ..knee.value = 6
+      ..ratio.value = 4
+      ..attack.value = 0.005
+      ..release.value = 0.25;
+    final makeup = context.createGain()..gain.value = _nightModeMakeup;
+    compressor.connect(makeup);
+    makeup.connect(context.destination);
+    return compressor;
+  }
+
   void _clearExternalTracks() {
     _clearSecondarySubtitle();
     _primaryReferenceCues = const [];
@@ -506,6 +646,8 @@ class HtmlVideoBackend extends PlayerBackend
     _completedStream.add(false);
 
     await _applySource(url, container: container, startPosition: startPosition);
+    if (!_isCurrentSource(source)) return;
+    await _applyNightMode();
     if (!_isCurrentSource(source)) return;
     // Style the first cue even if it arrives before the initial viewport poll.
     _applySubtitleAppearance();
@@ -1110,7 +1252,8 @@ class HtmlVideoBackend extends PlayerBackend
     final font = _cueFontSize(secondary: secondary);
     final key =
         '${cue.text}|$canvasWidth|$_cueCanvasHeight|${cue.size}|'
-        '$rawPosition|${cue.align}|$positionAlign|$font|$_subtitleFontWeight';
+        '$rawPosition|${cue.align}|$positionAlign|$font|$_subtitleFontWeight|'
+        '$_cueFontFamily';
     final cached = _cueLayouts[key];
     if (cached != null) return cached;
     final measure = web.HTMLDivElement()
@@ -1118,7 +1261,7 @@ class HtmlVideoBackend extends PlayerBackend
       ..style.cssText =
           'position:fixed;visibility:hidden;left:-10000px;'
           'white-space:pre-line;overflow-wrap:break-word;box-sizing:border-box;'
-          'font-family:sans-serif;font-size:${font}px;'
+          'font-family:$_cueFontFamily;font-size:${font}px;'
           'line-height:1.2;font-weight:${(_subtitleFontWeight ?? 400) >= 600 ? 700 : 400};';
     measure.appendChild(cue.getCueAsHTML());
     web.document.body?.appendChild(measure);
@@ -1370,6 +1513,11 @@ class HtmlVideoBackend extends PlayerBackend
     double? fontSize,
     int? fontWeight,
     double? verticalOffset,
+    double? strokeScale,
+    int? shadowColor,
+    double? shadowOffset,
+    double? shadowBlur,
+    String? fontFamily,
   }) async {
     if (_disposed) return;
     if (textColor != null) _subtitleTextColor = textColor;
@@ -1380,6 +1528,11 @@ class HtmlVideoBackend extends PlayerBackend
     if (verticalOffset != null) {
       _subtitleVerticalOffset = verticalOffset.clamp(0.0, 1.0);
     }
+    if (strokeScale != null) _subtitleStrokeScale = strokeScale;
+    if (shadowColor != null) _subtitleShadowColor = shadowColor;
+    if (shadowOffset != null) _subtitleShadowOffset = shadowOffset;
+    if (shadowBlur != null) _subtitleShadowBlur = shadowBlur;
+    if (fontFamily != null) _subtitleFont = subtitleFontNamed(fontFamily);
     _applySubtitleAppearance();
     _forEachTextTrack(_positionCues);
     _positionSecondaryCues();
@@ -1396,7 +1549,7 @@ class HtmlVideoBackend extends PlayerBackend
     rules.add(
       'background-color: ${_cssColor(_subtitleBackgroundColor) ?? 'transparent'}',
     );
-    rules.add('font-family: sans-serif');
+    rules.add('font-family: $_cueFontFamily');
     rules.add('font-size: ${_cueFontSize()}px');
     rules.add('line-height: 1.2');
     final weight = _subtitleFontWeight;
@@ -1404,23 +1557,49 @@ class HtmlVideoBackend extends PlayerBackend
       rules.add('font-weight: ${weight >= 600 ? 'bold' : 'normal'}');
     }
     final stroke = _cssColor(_subtitleStrokeColor);
+    final shadow = _cssColor(_subtitleShadowColor);
     // Offsets in em so the outline keeps its weight as the text is resized.
-    rules.add(
-      stroke == null
-          ? 'text-shadow: none'
-          : 'text-shadow: -0.04em -0.04em 0 $stroke, 0.04em -0.04em 0 $stroke, '
-                '-0.04em 0.04em 0 $stroke, 0.04em 0.04em 0 $stroke',
-    );
+    // The first shadow is drawn on top, so the drop shadow goes last.
+    String em(double value) => '${value.toStringAsFixed(3)}em';
+    final w = em(0.04 * _subtitleStrokeScale);
+    final offset = em(_subtitleShadowOffset);
+    final blur = em(_subtitleShadowBlur);
+    final shadows = [
+      if (stroke != null) ...[
+        '-$w -$w 0 $stroke',
+        '$w -$w 0 $stroke',
+        '-$w $w 0 $stroke',
+        '$w $w 0 $stroke',
+      ],
+      if (shadow != null) '$offset $offset $blur $shadow',
+    ];
+    rules.add('text-shadow: ${shadows.isEmpty ? 'none' : shadows.join(', ')}');
 
     final style = _subtitleStyleElement ??= _createSubtitleStyleElement();
     final secondaryColor = _cssColor(_secondaryTextColor);
+    final font = _subtitleFont;
 
     style.textContent =
+        '${font == null ? '' : _fontFaces(font)}'
         '#$_viewType::cue { ${rules.join('; ')} }\n'
         '#$_viewType::cue(.moonfin-secondary) { '
         'font-size: ${_cueFontSize(secondary: true)}px; '
         '${secondaryColor == null ? '' : 'color: $secondaryColor;'} }';
   }
+
+  String get _cueFontFamily {
+    final font = _subtitleFont;
+    return font == null ? 'sans-serif' : "'${font.family}', sans-serif";
+  }
+
+  /// The browser fetches the picked font itself, the first time a cue needs
+  /// it.
+  static String _fontFaces(SubtitleFont font) => [
+    for (final bold in [false, true])
+      "@font-face { font-family: '${font.family}'; "
+          'font-weight: ${bold ? 700 : 400}; '
+          "src: url('${font.url(bold: bold)}') format('truetype'); }\n",
+  ].join();
 
   web.HTMLStyleElement _createSubtitleStyleElement() {
     final style = web.HTMLStyleElement();
@@ -1599,6 +1778,58 @@ class HtmlVideoBackend extends PlayerBackend
     return HtmlElementView(viewType: _viewType);
   }
 
+  /// Whether the browser can float this video in a window of its own. Firefox
+  /// has no API for it, so the property is missing there.
+  bool get supportsPictureInPicture =>
+      web.document.has('pictureInPictureEnabled') &&
+      web.document.pictureInPictureEnabled &&
+      !_videoElement.disablePictureInPicture;
+
+  /// True while the video plays in the browser's floating window.
+  final ValueNotifier<bool> inPictureInPicture = ValueNotifier<bool>(false);
+
+  // An exit asked for while a request is still open, such as leaving the
+  // player before the window appears. The window is closed once it opens.
+  bool _pictureInPicturePending = false;
+  bool _pictureInPictureExitWanted = false;
+
+  /// Needs a recent click, so call it straight from the button's handler.
+  Future<void> enterPictureInPicture() async {
+    // A second press while the first request is open changes nothing.
+    if (_disposed || _pictureInPicturePending || !supportsPictureInPicture) {
+      return;
+    }
+    _pictureInPicturePending = true;
+    _pictureInPictureExitWanted = false;
+    try {
+      await _videoElement.requestPictureInPicture().toDart;
+    } catch (_) {
+      // Refused, for example before the video has any metadata. The button
+      // stays as it was, since no enter event follows.
+      return;
+    } finally {
+      _pictureInPicturePending = false;
+    }
+    if (_disposed || _pictureInPictureExitWanted) {
+      _pictureInPictureExitWanted = false;
+      try {
+        await web.document.exitPictureInPicture().toDart;
+      } catch (_) {}
+    }
+  }
+
+  Future<void> exitPictureInPicture() async {
+    if (_disposed) return;
+    if (_pictureInPicturePending) {
+      _pictureInPictureExitWanted = true;
+      return;
+    }
+    if (!inPictureInPicture.value) return;
+    try {
+      await web.document.exitPictureInPicture().toDart;
+    } catch (_) {}
+  }
+
   String _cssObjectFit(BoxFit fit) {
     switch (fit) {
       case BoxFit.fill:
@@ -1632,6 +1863,7 @@ class HtmlVideoBackend extends PlayerBackend
     _videoElement.pause();
     _videoElement.removeAttribute('src');
     _videoElement.load();
+    _audioContext?.close();
 
     _positionStream.close();
     _durationStream.close();
@@ -1641,5 +1873,6 @@ class HtmlVideoBackend extends PlayerBackend
     _completedStream.close();
     _errorStream.close();
     _tracksChangedStream.close();
+    inPictureInPicture.dispose();
   }
 }

@@ -11,6 +11,12 @@ class PlatformDetection {
 
   static const double _mobileFormFactorBreakpoint = 600;
 
+  /// Whether a touch screen of this size has room for the layouts desktop
+  /// uses, as a tablet or an opened folding phone does. Takes the live size,
+  /// since a fold changes it while the app runs.
+  static bool hasTabletSizedScreen(Size size) =>
+      size.shortestSide >= _mobileFormFactorBreakpoint;
+
   static const bool isAppleTV = bool.fromEnvironment('MOONFIN_TVOS');
 
   /// True for the dedicated Android TV flavor produced by the Android TV
@@ -40,6 +46,11 @@ class PlatformDetection {
   /// Flathub's ID isn't the native org.moonfin.linux.
   static String? get flatpakAppId => isLinux ? linuxFlatpakAppId() : null;
   static bool get isFlatpak => flatpakAppId != null;
+  static bool get isSnap => isLinux && linuxIsSnap();
+  static Future<Map<String, String>?> hostOsRelease() =>
+      isLinux ? linuxHostOsRelease() : Future.value();
+
+  static String? get cpuArch => isWindows || isLinux ? cpuArchitecture() : null;
 
   static String get linuxSessionType => '';
 
@@ -62,13 +73,22 @@ class PlatformDetection {
     }
     return switch (_interfaceLayout) {
       InterfaceLayout.tv => true,
-      InterfaceLayout.desktop || InterfaceLayout.phone => false,
+      InterfaceLayout.desktop => false,
+      // A remote can't reach the phone layout's tab bar, so a TV-only device
+      // would be stuck there with no way back to this setting.
+      InterfaceLayout.phone => _isTv && !_supportsTouchLayout,
       InterfaceLayout.automatic => _isTv,
     };
   }
 
   static bool _isTv = false;
   static void setTvMode(bool value) => _isTv = value;
+
+  static bool _supportsTouchLayout = true;
+  static void setSupportsTouchLayout(bool value) =>
+      _supportsTouchLayout = value;
+
+  static bool get canUsePhoneLayout => isAndroid && _supportsTouchLayout;
 
   /// The user's layout override. The compile time platforms above are never
   /// overridden, so this only steers the two where detection has to guess.
@@ -225,6 +245,10 @@ class PlatformDetection {
   static String? get deviceHardware => _capabilityString('deviceHardware');
   static String? get deviceSocModel => _capabilityString('deviceSocModel');
 
+  /// Amazon starts every Fire TV model name with AFT.
+  static bool get isFireTv =>
+      isAndroid && (deviceModel?.toUpperCase().startsWith('AFT') ?? false);
+
   static void setDisplayHdrTypes(Iterable<String>? values) {
     _hasDisplayHdrCapabilities = values != null;
     _displayHdrTypes
@@ -361,7 +385,8 @@ class PlatformDetection {
     return 0;
   }
 
-  static Size? get _screenLogicalSize {
+  /// The app window's size in logical pixels, or null before there is one.
+  static Size? get screenLogicalSize {
     final view = WidgetsBinding.instance.platformDispatcher.implicitView;
     if (view == null) return null;
     final pixelRatio = view.devicePixelRatio == 0 ? 1.0 : view.devicePixelRatio;
@@ -382,7 +407,7 @@ class PlatformDetection {
     if (_interfaceLayout == InterfaceLayout.desktop) return false;
     if (isDesktop) return false;
     if (isAndroid || isIOS) return true;
-    final size = _screenLogicalSize;
+    final size = screenLogicalSize;
     if (size == null) return _isMobilePlatformSignal;
     if (size.shortestSide <= 0) return _isMobilePlatformSignal;
     return size.shortestSide < _mobileFormFactorBreakpoint;

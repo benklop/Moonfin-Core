@@ -14,8 +14,10 @@ import 'package:playback_core/playback_core.dart';
 import '../../../data/models/aggregated_item.dart';
 import '../../../data/utils/alphabet_bucket.dart';
 import '../../../data/repositories/mdblist_repository.dart';
+import '../../../data/repositories/multi_server_repository.dart';
 import '../../../data/services/background_service.dart';
 import '../../../data/services/media_server_client_factory.dart';
+import '../../../data/utils/merged_copies.dart';
 import '../../../data/viewmodels/library_browse_view_model.dart';
 import '../../../preference/preference_constants.dart';
 import '../../../preference/user_preferences.dart';
@@ -36,6 +38,7 @@ import '../../widgets/focus/context_menu_sheet.dart';
 import '../../widgets/focus/focusable_toolbar_button.dart';
 import '../../widgets/focus/request_initial_focus.dart';
 import '../../widgets/media_card.dart';
+import '../../widgets/merged_copy_picker.dart';
 import '../../widgets/overlay_sheet.dart';
 import '../../widgets/quick_return_wrapper.dart';
 import '../../widgets/rating_display.dart';
@@ -149,6 +152,10 @@ class LibraryBrowseScreen extends StatefulWidget {
   final List<String>? includeItemTypes;
   final bool favoritesOnly;
 
+  /// Set by the settings live preview, which draws the library in this style
+  /// with its first card held in focus and leaves the app's backdrop alone.
+  final LibraryStyle? previewStyle;
+
   const LibraryBrowseScreen({
     super.key,
     required this.libraryId,
@@ -158,6 +165,7 @@ class LibraryBrowseScreen extends StatefulWidget {
     this.studioName,
     this.includeItemTypes,
     this.favoritesOnly = false,
+    this.previewStyle,
   });
 
   @override
@@ -186,6 +194,7 @@ class _LibraryBrowseScreenState extends State<LibraryBrowseScreen>
     super.initState();
     final client = GetIt.instance<MediaServerClientFactory>()
         .clientForServerOrActive(widget.serverId);
+    final mergedType = mergedLibraryType(widget.libraryId);
     _vm = LibraryBrowseViewModel(
       libraryId: widget.libraryId,
       client: client,
@@ -196,14 +205,21 @@ class _LibraryBrowseScreenState extends State<LibraryBrowseScreen>
       overrideName: widget.genreName ?? widget.studioName,
       includeItemTypes: widget.includeItemTypes,
       favoritesOnly: widget.favoritesOnly,
+      loadMergedLibrary: mergedType == null
+          ? null
+          : () => GetIt.instance<MultiServerRepository>().mergedLibrary(
+              mergedType,
+            ),
     );
     _vm.addListener(_onChanged);
     _vm.load();
     _scrollController.addListener(_onScroll);
-    _backgroundSub = _backgroundService.backgroundStream.listen((url) {
-      if (mounted) setState(() => _backdropUrl = url);
-    });
-    _backdropUrl = _backgroundService.currentUrl;
+    if (widget.previewStyle == null) {
+      _backgroundSub = _backgroundService.backgroundStream.listen((url) {
+        if (mounted) setState(() => _backdropUrl = url);
+      });
+      _backdropUrl = _backgroundService.currentUrl;
+    }
     _prefs.addListener(_onChanged);
     InlineBackInterceptor.push(_backToAlphabet);
   }
@@ -285,8 +301,28 @@ class _LibraryBrowseScreenState extends State<LibraryBrowseScreen>
     }
   }
 
+  LibraryBrowseState? _lastState;
+
   void _onChanged() {
+    // A new sort or filter starts over at the top. The grid stayed up through
+    // the reload, so its scroll and remembered card belong to the old list.
+    if (_lastState == LibraryBrowseState.loading &&
+        _vm.state == LibraryBrowseState.ready) {
+      if (_scrollController.hasClients) _scrollController.jumpTo(0);
+      if (lastFocusedGridIndex != null) lastFocusedGridIndex = 0;
+      // A new list that starts like the old one still needs the grid's focus
+      // nodes and fill count reset.
+      _lastGridItemsLength = -1;
+    }
+    _lastState = _vm.state;
     _hasSubtitlesCache = null;
+    if (widget.previewStyle != null &&
+        _vm.focusedItem == null &&
+        _vm.currentCategoryItems.isNotEmpty) {
+      final first = _vm.currentCategoryItems.first;
+      _backdropUrl = _backgroundService.backdropUrlsFor(first).firstOrNull;
+      _vm.setFocusedItem(first);
+    }
     if (mounted) setState(() {});
     _maybeBumpGridVersion();
   }
@@ -299,6 +335,10 @@ class _LibraryBrowseScreenState extends State<LibraryBrowseScreen>
       );
 
   bool get _showCardTitles => _prefs.get(UserPreferences.libraryCardTitles);
+  bool get _hideWatchProgress =>
+      _prefs.get(UserPreferences.hideLibraryWatchProgress);
+  bool get _hideUnwatchedCount =>
+      _prefs.get(UserPreferences.hideLibraryUnwatchedCount);
 
   @override
   void didChangeDependencies() {
@@ -526,20 +566,23 @@ class _LibraryBrowseScreenState extends State<LibraryBrowseScreen>
       return;
     }
 
-    context
-        .push(
-          Destinations.itemOrPhoto(
-            item.id,
-            serverId: item.serverId,
-            type: item.type,
-            channelId: item.channelId,
-          ),
-        )
-        .then((result) {
-          if (result == true && mounted) {
-            _vm.load();
-          }
-        });
+    openPickedCopy(context, item, (copy) {
+      context
+          .push(
+            Destinations.itemOrPhoto(
+              copy.id,
+              serverId: copy.serverId,
+              type: copy.type,
+              channelId: copy.channelId,
+            ),
+            extra: copy,
+          )
+          .then((result) {
+            if (result == true && mounted) {
+              _vm.refresh();
+            }
+          });
+    });
   }
 
   double? _displayPlayedPercentage(AggregatedItem item) {
@@ -647,7 +690,7 @@ class _LibraryBrowseScreenState extends State<LibraryBrowseScreen>
       );
 
   String? _imageUrl(AggregatedItem item, {double? cellWidth}) {
-    final api = _vm.imageApi;
+    final api = _vm.imageApiFor(item);
     final width = cellWidth ?? _cardWidth();
     final posterMaxW = _requestWidthFor(width, ArtworkShape.poster);
     final landscapeMaxW = _requestWidthFor(width, ArtworkShape.landscape);
@@ -929,7 +972,8 @@ class _LibraryBrowseScreenState extends State<LibraryBrowseScreen>
     );
   }
 
-  LibraryStyle get _libraryStyle => _prefs.get(UserPreferences.libraryStyle);
+  LibraryStyle get _libraryStyle =>
+      widget.previewStyle ?? _prefs.get(UserPreferences.libraryStyle);
 
   bool get _usesDockedPanel =>
       _libraryStyle == LibraryStyle.docked && !_isCompact(context);
@@ -1374,7 +1418,7 @@ class _LibraryBrowseScreenState extends State<LibraryBrowseScreen>
   Widget _buildBody() {
     final showHorizChevrons =
         _horizontalGridIsScrollable &&
-        _vm.state == LibraryBrowseState.ready &&
+        _vm.state != LibraryBrowseState.error &&
         PlatformDetection.useDesktopUi &&
         !PlatformDetection.isTV;
     return Column(
@@ -1410,7 +1454,8 @@ class _LibraryBrowseScreenState extends State<LibraryBrowseScreen>
           ),
         Expanded(
           child: switch (_vm.state) {
-            LibraryBrowseState.loading => SkeletonLibraryGrid(
+            LibraryBrowseState.loading when _vm.items.isEmpty =>
+              SkeletonLibraryGrid(
                 cardWidth: _cardWidth(),
                 aspectRatio: _gridBaseAspectRatio(),
                 isSongs: _isSongsBrowse,
@@ -1433,7 +1478,8 @@ class _LibraryBrowseScreenState extends State<LibraryBrowseScreen>
                   ],
                 ),
               ),
-            LibraryBrowseState.ready =>
+            // A reload keeps the old cards up until the new ones arrive.
+            LibraryBrowseState.loading || LibraryBrowseState.ready =>
               _isSongsBrowse ? _buildSongsList() : _buildGrid(),
           },
         ),
@@ -1441,14 +1487,20 @@ class _LibraryBrowseScreenState extends State<LibraryBrowseScreen>
     );
   }
 
+  /// A search still reading the rest of the library may find something yet,
+  /// so it shows a spinner until it has looked everywhere.
+  Widget _buildNothingFound() => Center(
+    child: _vm.searchFilling
+        ? CircularProgressIndicator(color: _jellyfinBlue)
+        : Text(
+            AppLocalizations.of(context).noItemsFound,
+            style: const TextStyle(color: Colors.white70),
+          ),
+  );
+
   Widget _buildSongsList() {
     if (_vm.items.isEmpty) {
-      return Center(
-        child: Text(
-          AppLocalizations.of(context).noItemsFound,
-          style: const TextStyle(color: Colors.white70),
-        ),
-      );
+      return _buildNothingFound();
     }
     final isMobile = _isCompact(context);
     final hPad = isMobile ? 16.0 : _horizontalPadding;
@@ -1487,12 +1539,7 @@ class _LibraryBrowseScreenState extends State<LibraryBrowseScreen>
 
   Widget _buildGrid() {
     if (_vm.items.isEmpty) {
-      return Center(
-        child: Text(
-          AppLocalizations.of(context).noItemsFound,
-          style: const TextStyle(color: Colors.white70),
-        ),
-      );
+      return _buildNothingFound();
     }
 
     if (_vm.scrollDirection == LibraryScrollDirection.horizontal) {
@@ -1813,7 +1860,9 @@ class _LibraryBrowseScreenState extends State<LibraryBrowseScreen>
     Widget card(BuildContext? revealContext) {
       return MediaCard(
         animeMarkerItemId: item.id,
+        posterBadgeItemId: item.id,
         recordingItemId: item.id,
+        imageOverlays: mergedServerCountOverlays(context, item),
         title: item.name,
         subtitle: _cardSubtitle(item),
         showLabel: _showCardTitles,
@@ -1827,8 +1876,9 @@ class _LibraryBrowseScreenState extends State<LibraryBrowseScreen>
         suppressFocusGlow: isNeon,
         isPlayed: item.isPlayed,
         isFavorite: item.isFavorite,
-        unplayedCount: item.unplayedItemCount,
-        playedPercentage: _displayPlayedPercentage(item),
+        unplayedCount: _hideUnwatchedCount ? null : item.unplayedItemCount,
+        playedPercentage:
+            _hideWatchProgress ? null : _displayPlayedPercentage(item),
         watchedBehavior: watchedBehavior,
         itemType: item.type,
         onFocus: isMobile
@@ -1919,12 +1969,7 @@ class _LibraryBrowseScreenState extends State<LibraryBrowseScreen>
     Map<String, List<AggregatedItem>> categories,
   ) {
     if (categories.isEmpty) {
-      return Center(
-        child: Text(
-          AppLocalizations.of(context).noItemsFound,
-          style: const TextStyle(color: Colors.white70),
-        ),
-      );
+      return _buildNothingFound();
     }
 
     final cardWidth = _cardWidth() * _kGroupedRowCardScale;
@@ -2088,7 +2133,9 @@ class _LibraryBrowseScreenState extends State<LibraryBrowseScreen>
                       if (index >= items.length) return null;
                       final item = items[index];
                       return MediaCard(
+                        posterBadgeItemId: item.id,
                         recordingItemId: item.id,
+                        imageOverlays: mergedServerCountOverlays(context, item),
                         title: item.name,
                         subtitle: _cardSubtitle(item),
                         showLabel: _showCardTitles,
@@ -2101,8 +2148,12 @@ class _LibraryBrowseScreenState extends State<LibraryBrowseScreen>
                         suppressFocusGlow: isNeon,
                         isPlayed: item.isPlayed,
                         isFavorite: item.isFavorite,
-                        unplayedCount: item.unplayedItemCount,
-                        playedPercentage: _displayPlayedPercentage(item),
+                        unplayedCount: _hideUnwatchedCount
+                            ? null
+                            : item.unplayedItemCount,
+                        playedPercentage: _hideWatchProgress
+                            ? null
+                            : _displayPlayedPercentage(item),
                         watchedBehavior: watchedBehavior,
                         itemType: item.type,
                         onFocus: () => _onItemFocused(item),

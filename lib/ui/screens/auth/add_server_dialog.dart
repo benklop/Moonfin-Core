@@ -90,6 +90,10 @@ const _warningText = Color(0xFFFFD27A);
     tile: const Color(0x245EC7BC),
     glyph: const Color(0xFF5EC7BC),
   ),
+  ServerType.audiobookshelf => (
+    tile: const Color(0x246FA8DC),
+    glyph: const Color(0xFF8DBDE8),
+  ),
 };
 
 String _brand(ServerType type) => switch (type) {
@@ -97,6 +101,7 @@ String _brand(ServerType type) => switch (type) {
   ServerType.emby => 'Emby',
   ServerType.plex => 'Plex',
   ServerType.silo => 'Silo',
+  ServerType.audiobookshelf => 'Audiobookshelf',
 };
 
 ButtonStyle _primaryStyle({bool compact = false}) {
@@ -156,9 +161,10 @@ ButtonStyle _noticeButtonStyle() {
 }
 
 class AddServerButton extends StatefulWidget {
-  const AddServerButton({super.key, required this.onPressed});
+  const AddServerButton({super.key, required this.onPressed, this.focusNode});
 
   final VoidCallback? onPressed;
+  final FocusNode? focusNode;
 
   @override
   State<AddServerButton> createState() => _AddServerButtonState();
@@ -198,6 +204,7 @@ class _AddServerButtonState extends State<AddServerButton> {
           type: MaterialType.transparency,
           child: InkWell(
             onTap: widget.onPressed,
+            focusNode: widget.focusNode,
             onHover: (hovered) => setState(() => _hovered = hovered),
             onFocusChange: (focused) => setState(() => _focused = focused),
             borderRadius: BorderRadius.circular(16),

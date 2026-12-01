@@ -17,17 +17,31 @@ import '../models/aggregated_item.dart';
 import '../models/aggregated_library.dart';
 import '../models/home_row.dart';
 import '../services/media_server_client_factory.dart';
+import '../utils/aggregated_item_sort.dart';
 import '../utils/blocked_ratings.dart';
 import '../utils/bounded_concurrency.dart';
 import '../utils/genre_browse_utils.dart';
 import '../utils/latest_media_row_normalizer.dart';
+import '../utils/merged_copies.dart';
 import '../utils/next_up_cutoff.dart';
 import '../utils/next_up_enrichment.dart';
 import '../utils/playlist_utils.dart';
+import '../utils/studio_row_page.dart';
 import 'search_repository.dart';
 import 'user_views_repository.dart';
 import '../../l10n/app_localizations.dart';
 import '../../l10n/current_app_localizations.dart';
+
+/// One server's library inside a merged library.
+typedef MergedLibrarySource = ({ServerUserSession session, String libraryId});
+
+/// A merged library's name, the server libraries it reads, and whether every
+/// server answered.
+typedef MergedLibrary = ({
+  String name,
+  List<MergedLibrarySource> sources,
+  bool complete,
+});
 
 class ServerUserSession {
   final Server server;
@@ -68,13 +82,23 @@ class MultiServerRepository {
   static const _genreArtworkConcurrency = 6;
 
   List<ServerUserSession>? _cachedSessions;
+  int? _cachedSessionGeneration;
   DateTime _cacheExpiry = DateTime(0);
+  final Set<String> _warnedFallbackServers = {};
   final Map<String, int> _rowOffsets = {};
   final Map<String, int> _rowTotals = {};
+  // Playlists a server returned on the first page that didn't make the cut
+  // for the merged row. Loading more adds them back.
+  final Map<String, List<AggregatedItem>> _rowHeldBack = {};
+  // Bumped when the offsets are cleared, so a load more still running from
+  // before a refresh can't change the refreshed rows' paging.
+  int _pagingGeneration = 0;
 
   void clearOffsets() {
+    _pagingGeneration++;
     _rowOffsets.clear();
     _rowTotals.clear();
+    _rowHeldBack.clear();
   }
 
   MultiServerRepository(
@@ -92,12 +116,21 @@ class MultiServerRepository {
   }
 
   Future<List<ServerUserSession>> getLoggedInServers() async {
-    if (_cachedSessions != null && DateTime.now().isBefore(_cacheExpiry)) {
+    final generation = _sessionRepo.accountSelectionGeneration;
+    if (generation == null) return const [];
+    if (_cachedSessionGeneration == generation &&
+        _cachedSessions != null &&
+        DateTime.now().isBefore(_cacheExpiry)) {
       return _cachedSessions!;
     }
 
     final servers = _authStore.getServers();
     final activeServerId = _sessionRepo.activeServerId;
+    final activeUserId = _sessionRepo.activeUserId;
+    final activeUser = activeServerId == null || activeUserId == null
+        ? null
+        : _authStore.getUser(activeServerId, activeUserId);
+    final activeName = activeUser?.name.toLowerCase();
 
     final sessions = <ServerUserSession>[];
     final siloTokens = SiloTokenStorage(_authStore);
@@ -107,22 +140,34 @@ class MultiServerRepository {
         final users = _authStore.getUsers(server.id);
         if (users.isEmpty) continue;
 
-        String? userId;
         String? accessToken;
         PrivateUser? chosenUser;
 
-        if (server.id == activeServerId && _sessionRepo.activeUserId != null) {
-          final activeUser = users
-              .where((u) => u.id == _sessionRepo.activeUserId)
-              .firstOrNull;
-          if (activeUser != null && activeUser.accessToken.isNotEmpty) {
-            userId = activeUser.id;
-            accessToken = activeUser.accessToken;
-            chosenUser = activeUser;
+        final matchSecondaryUser =
+            activeServerId != null &&
+            server.id != activeServerId &&
+            (server.serverType == ServerType.jellyfin ||
+                server.serverType == ServerType.emby ||
+                server.serverType == ServerType.audiobookshelf);
+        if (server.id == activeServerId &&
+            activeUser != null &&
+            activeUser.accessToken.isNotEmpty) {
+          accessToken = activeUser.accessToken;
+          chosenUser = activeUser;
+        } else if (matchSecondaryUser &&
+            activeName != null &&
+            activeName.isNotEmpty) {
+          final match = users
+              .where((user) => user.name.toLowerCase() == activeName)
+              .singleOrNull;
+          if (match != null && match.accessToken.isNotEmpty) {
+            chosenUser = match;
+            accessToken = match.accessToken;
           }
         }
 
-        if (userId == null) {
+        final useFallback = chosenUser == null;
+        if (useFallback) {
           final token = await _credentialStore.getToken(server.id);
           // Another Silo server: its most recently used profile that needs
           // no PIN now, not whichever profile was stored first.
@@ -134,7 +179,6 @@ class MultiServerRepository {
           for (final user in candidates) {
             final userToken = token ?? user.accessToken;
             if (userToken.isNotEmpty) {
-              userId = user.id;
               accessToken = userToken;
               chosenUser = user;
               break;
@@ -142,13 +186,23 @@ class MultiServerRepository {
           }
         }
 
-        if (userId == null ||
-            chosenUser == null ||
-            accessToken == null ||
-            accessToken.isEmpty) {
+        // Credentials are written on shared clients. A lookup that waited on
+        // secure storage must never replace the new viewer's login.
+        if (_sessionRepo.accountSelectionGeneration != generation) {
+          return const [];
+        }
+        if (chosenUser == null || accessToken == null) {
           continue;
         }
 
+        if (useFallback &&
+            matchSecondaryUser &&
+            _warnedFallbackServers.add(server.id)) {
+          _logger.w(
+            'MultiServer: No usable username match on ${server.name}. '
+            'Using the default account selection.',
+          );
+        }
         final client = _clientFactory.getClient(
           serverId: server.id,
           serverType: server.serverType,
@@ -161,32 +215,52 @@ class MultiServerRepository {
           user: chosenUser,
           accessToken: accessToken,
         );
-        client.userId = userId;
+        client.userId = chosenUser.id;
 
         sessions.add(
-          ServerUserSession(server: server, userId: userId, client: client),
+          ServerUserSession(
+            server: server,
+            userId: chosenUser.id,
+            client: client,
+          ),
         );
       } catch (e) {
         _logger.w('MultiServer: Error checking server ${server.name}: $e');
       }
     }
 
+    if (_sessionRepo.accountSelectionGeneration != generation) return const [];
     _cachedSessions = sessions;
+    _cachedSessionGeneration = generation;
     _cacheExpiry = DateTime.now().add(_sessionCacheDuration);
     return sessions;
   }
 
-  // Concurrent callers share one in-flight aggregation instead of each
-  // fanning out to every server.
-  Future<List<AggregatedLibrary>>? _inFlightLibraries;
+  // Share an in-flight aggregation only within the same account generation.
+  ({int generation, Future<List<AggregatedLibrary>> result})? _inFlightLibraries;
 
-  Future<List<AggregatedLibrary>> getAggregatedLibraries() =>
-      _inFlightLibraries ??= _getAggregatedLibrariesNow().whenComplete(
-        () => _inFlightLibraries = null,
-      );
+  Future<List<AggregatedLibrary>> getAggregatedLibraries() {
+    final generation = _sessionRepo.accountSelectionGeneration;
+    if (generation == null) return Future.value(const []);
+    final pending = _inFlightLibraries;
+    if (pending != null && pending.generation == generation) {
+      return pending.result;
+    }
 
-  Future<List<AggregatedLibrary>> _getAggregatedLibrariesNow() async {
+    final result = _getAggregatedLibrariesNow(generation).whenComplete(() {
+      if (_inFlightLibraries?.generation == generation) {
+        _inFlightLibraries = null;
+      }
+    });
+    _inFlightLibraries = (generation: generation, result: result);
+    return result;
+  }
+
+  Future<List<AggregatedLibrary>> _getAggregatedLibrariesNow(
+    int generation,
+  ) async {
     final sessions = await getLoggedInServers();
+    if (_sessionRepo.accountSelectionGeneration != generation) return const [];
     final hasMultiple = sessions.length > 1;
 
     final results = await Future.wait(
@@ -219,7 +293,55 @@ class MultiServerRepository {
       ),
     );
 
-    return results.expand((e) => e).toList();
+    if (_sessionRepo.accountSelectionGeneration != generation) return const [];
+    final libraries = results.expand((e) => e).toList();
+    if (!_mergesLibraries) return libraries;
+    return mergeLibrariesByType(libraries, nameOf: _mergedLibraryName);
+  }
+
+  static bool get _mergesLibraries =>
+      GetIt.instance.isRegistered<UserPreferences>() &&
+      GetIt.instance<UserPreferences>().effectiveMergeLibrariesByType;
+
+  String _mergedLibraryName(String collectionType) =>
+      collectionType == 'movies' ? _l10n.movies : _l10n.tvShows;
+
+  /// The name of the merged library of [collectionType] and every server's
+  /// library it reads, the active server's first so a tie in the sort shows
+  /// that copy. A server that doesn't answer is left out.
+  Future<MergedLibrary> mergedLibrary(String collectionType) async {
+    final sessions = await getLoggedInServers();
+    final activeServerId = _sessionRepo.activeServerId;
+    final ordered = [
+      ...sessions.where((session) => session.server.id == activeServerId),
+      ...sessions.where((session) => session.server.id != activeServerId),
+    ];
+    var complete = true;
+    Future<List<MergedLibrarySource>> sourcesOf(
+      ServerUserSession session,
+    ) async {
+      try {
+        final response = await _withTimeout(
+          () => loadVisibleUserViews(session.client),
+          label: 'merged libraries from ${session.server.name}',
+        );
+        return [
+          for (final view in response['Items'] as List? ?? const [])
+            if (view is Map && view['CollectionType'] == collectionType)
+              (session: session, libraryId: view['Id'].toString()),
+        ];
+      } catch (_) {
+        complete = false;
+        return const [];
+      }
+    }
+
+    final perServer = await Future.wait(ordered.map(sourcesOf));
+    return (
+      name: _mergedLibraryName(collectionType),
+      sources: perServer.expand((sources) => sources).toList(),
+      complete: complete,
+    );
   }
 
   Future<HomeRow> getAggregatedResume({int limit = _defaultLimit}) async {
@@ -355,7 +477,7 @@ class MultiServerRepository {
       ),
     );
 
-    final all = results.expand((e) => e).toList();
+    var all = results.expand((e) => e).toList();
     if (sortBy == 'SortName') {
       if (sortOrder == 'Ascending') {
         all.sort((a, b) => a.name.compareTo(b.name));
@@ -363,10 +485,27 @@ class MultiServerRepository {
         all.sort((a, b) => b.name.compareTo(a.name));
       }
     } else {
-      _sortAggregatedItems(all, sortBy: sortBy, sortOrder: sortOrder);
+      all = sortAggregatedItems(all, sortBy: sortBy, sortOrder: sortOrder);
     }
 
     final takenItems = all.take(limit).toList();
+    // The merged row keeps only [limit] of all the servers' first pages, so
+    // hold the rest back for loading more, which starts past those pages.
+    final taken = {
+      for (final item in takenItems) '${item.serverId}_${item.id}',
+    };
+    for (var i = 0; i < sessions.length; i++) {
+      final cacheKey = '${cacheKeyPrefix}_${sessions[i].server.id}';
+      final heldBack = results[i]
+          .where((item) => !taken.contains('${item.serverId}_${item.id}'))
+          .toList();
+      _rowOffsets[cacheKey] = limit;
+      if (heldBack.isEmpty) {
+        _rowHeldBack.remove(cacheKey);
+      } else {
+        _rowHeldBack[cacheKey] = heldBack;
+      }
+    }
     final totalCount = sessions.fold<int>(0, (sum, session) {
       return sum + (_rowTotals['${cacheKeyPrefix}_${session.server.id}'] ?? 0);
     });
@@ -482,30 +621,30 @@ class MultiServerRepository {
     final sessions = await getLoggedInServers();
     final perServer = (limit * 3).clamp(1, 100);
 
-    final results = await Future.wait(
-      sessions.map(
-        (session) => _withTimeout(() async {
-          final response = await session.client.itemsApi.getGenres(
-            sortBy: sortBy,
-            sortOrder: sortOrder,
-            recursive: true,
-            limit: perServer,
-            fields: 'ItemCounts,PrimaryImageAspectRatio',
-            includeItemTypes: browseItemTypes,
-          );
-          final items = await _buildBrowsableGenresForSession(
-            session,
-            response,
-            includeItemTypes: browseItemTypes,
-          );
-          _rowTotals['${cacheKeyPrefix}_${session.server.id}'] =
-              response['TotalRecordCount'] as int? ?? items.length;
-          return items;
-        }, label: '$cacheKeyPrefix from ${session.server.name}'),
-      ),
-    );
+    final results = await _gatherPerServer(sessions, (session) async {
+      final response = await session.client.itemsApi.getGenres(
+        sortBy: sortBy,
+        sortOrder: sortOrder,
+        recursive: true,
+        limit: perServer,
+        fields: 'ItemCounts,PrimaryImageAspectRatio',
+        includeItemTypes: browseItemTypes,
+      );
+      // No server can put more than [limit] genres into the row, and each one
+      // costs a request for its artwork, so a big library would otherwise run
+      // past the per-server timeout.
+      final items = await _buildBrowsableGenresForSession(
+        session,
+        response,
+        includeItemTypes: browseItemTypes,
+        maxGenres: limit,
+      );
+      _rowTotals['${cacheKeyPrefix}_${session.server.id}'] =
+          response['TotalRecordCount'] as int? ?? items.length;
+      return items;
+    }, label: cacheKeyPrefix);
 
-    final all = _sortAggregatedItems(
+    final all = sortAggregatedItems(
       results.expand((e) => e).toList(growable: false),
       sortBy: sortBy,
       sortOrder: sortOrder,
@@ -543,23 +682,34 @@ class MultiServerRepository {
         .map((s) => s.trim())
         .where((s) => s.isNotEmpty)
         .toSet();
+    if (selectedSet.isEmpty) {
+      (sortBy, sortOrder) = unpickedStudioSort(sortBy, sortOrder);
+    }
 
     final results = await Future.wait(
       sessions.map(
         (session) => _withTimeout(() async {
+          // Pages are read by name and the row is sorted below.
           Future<Map<String, dynamic>> fetchPage(int startIndex, int limit) =>
               session.client.itemsApi.getStudios(
                 userId: session.client.userId,
-                sortBy: sortBy,
-                sortOrder: sortOrder,
+                sortBy: _defaultSortBy,
+                sortOrder: _defaultSortOrder,
                 recursive: true,
                 startIndex: startIndex,
                 limit: limit,
-                fields: 'ItemCounts,PrimaryImageAspectRatio',
+                fields:
+                    'ItemCounts,PrimaryImageAspectRatio,DateCreated,SortName',
               );
 
           if (selectedSet.isEmpty) {
-            final response = await fetchPage(0, perServer);
+            final response = await fetchStudioRowPage(
+              fetchPage,
+              sortBy: sortBy,
+              sortOrder: sortOrder,
+              limit: perServer,
+              pageSize: _studioPageSize,
+            );
             return _parseItems(response, session.server.id);
           }
           return _collectStudios(selectedSet, session.server.id, fetchPage);
@@ -567,7 +717,7 @@ class MultiServerRepository {
       ),
     );
 
-    final all = _sortAggregatedItems(
+    final all = sortAggregatedItems(
       results.expand((e) => e).toList(growable: false),
       sortBy: sortBy,
       sortOrder: sortOrder,
@@ -621,9 +771,10 @@ class MultiServerRepository {
 
   Future<(List<AggregatedItem>, int)> loadMore({required HomeRow row}) async {
     if (!row.hasMore || row.items.length >= _maxItems) {
-      return (row.items, row.totalCount);
+      return (row.items, row.items.length);
     }
 
+    final generation = _pagingGeneration;
     final prefs = GetIt.instance.isRegistered<UserPreferences>()
         ? GetIt.instance<UserPreferences>()
         : null;
@@ -635,6 +786,7 @@ class MultiServerRepository {
       itemsByServer.putIfAbsent(item.serverId, () => []).add(item);
     }
 
+    final nextOffsets = <String, int>{};
     final results = await Future.wait(
       sessions.map(
         (session) => _withTimeout(() async {
@@ -647,12 +799,16 @@ class MultiServerRepository {
           if (trackedOffset != null && trackedOffset > existingCount) {
             startIndex = trackedOffset;
           }
+          // A tracked offset is exactly where the server's playlists go on.
+          // Without one, round up to a whole page, since filtering can leave
+          // fewer of them in the row than the server returned.
+          final playlistStartIndex = trackedOffset != null
+              ? startIndex
+              : (startIndex / _defaultLimit).ceil() * _defaultLimit;
 
           switch (row.rowType) {
             case HomeRowType.playlists:
-              final pageCount = (startIndex / _defaultLimit).ceil();
-              final targetStartIndex = pageCount * _defaultLimit;
-              _rowOffsets[cacheKey] = targetStartIndex + _defaultLimit;
+              nextOffsets[cacheKey] = playlistStartIndex + _defaultLimit;
               final sortBy =
                   prefs?.get(UserPreferences.playlistsRowSortBy).apiValue ??
                   _defaultSortBy;
@@ -665,7 +821,7 @@ class MultiServerRepository {
                 sortBy: sortBy,
                 sortOrder: sortOrder,
                 recursive: true,
-                startIndex: targetStartIndex,
+                startIndex: playlistStartIndex,
                 limit: _defaultLimit,
                 fields: _fields,
                 enableImageTypes: _imageTypes,
@@ -677,11 +833,9 @@ class MultiServerRepository {
               );
               _rowTotals[cacheKey] =
                   response['TotalRecordCount'] as int? ?? items.length;
-              return items;
+              return [...?_rowHeldBack[cacheKey], ...items];
             case HomeRowType.audioPlaylists:
-              final pageCount = (startIndex / _defaultLimit).ceil();
-              final targetStartIndex = pageCount * _defaultLimit;
-              _rowOffsets[cacheKey] = targetStartIndex + _defaultLimit;
+              nextOffsets[cacheKey] = playlistStartIndex + _defaultLimit;
               final sortBy =
                   prefs?.get(UserPreferences.audioRowsSortBy).apiValue ??
                   _defaultSortBy;
@@ -694,7 +848,7 @@ class MultiServerRepository {
                 sortBy: sortBy,
                 sortOrder: sortOrder,
                 recursive: true,
-                startIndex: targetStartIndex,
+                startIndex: playlistStartIndex,
                 limit: _defaultLimit,
                 fields: _fields,
                 enableImageTypes: _imageTypes,
@@ -707,9 +861,9 @@ class MultiServerRepository {
               );
               _rowTotals[cacheKey] =
                   response['TotalRecordCount'] as int? ?? items.length;
-              return items;
+              return [...?_rowHeldBack[cacheKey], ...items];
             case HomeRowType.audioArtists:
-              _rowOffsets[cacheKey] = startIndex + _defaultLimit;
+              nextOffsets[cacheKey] = startIndex + _defaultLimit;
               final sortBy =
                   prefs?.get(UserPreferences.audioRowsSortBy).apiValue ??
                   _defaultSortBy;
@@ -733,7 +887,7 @@ class MultiServerRepository {
                   response['TotalRecordCount'] as int? ?? items.length;
               return items;
             case HomeRowType.audioAlbums:
-              _rowOffsets[cacheKey] = startIndex + _defaultLimit;
+              nextOffsets[cacheKey] = startIndex + _defaultLimit;
               final sortBy =
                   prefs?.get(UserPreferences.audioRowsSortBy).apiValue ??
                   _defaultSortBy;
@@ -764,7 +918,7 @@ class MultiServerRepository {
               final sortOrder =
                   prefs?.get(UserPreferences.favoritesRowSortOrder).apiValue ??
                   _defaultSortOrder;
-              _rowOffsets[cacheKey] = startIndex + _defaultLimit;
+              nextOffsets[cacheKey] = startIndex + _defaultLimit;
 
               final response = await session.client.itemsApi.getItems(
                 includeItemTypes: favoriteFilter.itemTypes,
@@ -789,7 +943,7 @@ class MultiServerRepository {
               final sortOrder =
                   prefs?.get(UserPreferences.collectionsRowSortOrder).apiValue ??
                   _defaultSortOrder;
-              _rowOffsets[cacheKey] = startIndex + _defaultLimit;
+              nextOffsets[cacheKey] = startIndex + _defaultLimit;
 
               final response = await session.client.itemsApi.getItems(
                 includeItemTypes: const ['BoxSet'],
@@ -822,7 +976,7 @@ class MultiServerRepository {
               if (row.id == 'genres') {
                 final pageCount = (startIndex / _defaultLimit).ceil();
                 final targetStartIndex = pageCount * _defaultLimit;
-                _rowOffsets[cacheKey] = targetStartIndex + _defaultLimit;
+                nextOffsets[cacheKey] = targetStartIndex + _defaultLimit;
 
                 final response = await session.client.itemsApi.getGenres(
                   sortBy: sortBy,
@@ -842,7 +996,7 @@ class MultiServerRepository {
                     response['TotalRecordCount'] as int? ?? items.length;
                 return items;
               } else {
-                _rowOffsets[cacheKey] = startIndex + _defaultLimit;
+                nextOffsets[cacheKey] = startIndex + _defaultLimit;
 
                 final response = await session.client.itemsApi.getItems(
                   genreIds: [row.id],
@@ -870,20 +1024,50 @@ class MultiServerRepository {
                   final parentId = parts[2];
                   if (serverId != rowServerId) return const <AggregatedItem>[];
 
-                  _rowOffsets[cacheKey] = startIndex + _defaultLimit;
+                  nextOffsets[cacheKey] = startIndex + _defaultLimit;
                   final targetLimit = startIndex + _defaultLimit;
+                  final hideWatched =
+                      prefs?.get(UserPreferences.hideWatchedInRecentRows) ??
+                      false;
+                  var fetchLimit = latestMediaFetchLimitForCollection(
+                    null,
+                    defaultLimit: targetLimit,
+                    maxLimit: _maxItems,
+                    hideWatched: hideWatched,
+                  );
 
-                  final response = await session.client.itemsApi.getLatestItems(
+                  var response = await session.client.itemsApi.getLatestItems(
                     parentId: parentId,
-                    limit: targetLimit,
+                    limit: fetchLimit,
                     fields: _fields,
                     enableImageTypes: _imageTypes,
                     imageTypeLimit: _imageTypeLimit,
                   );
-                  final items = normalizeLatestMediaItems(
-                    _parseItems(response, serverId),
+                  var rawItems = _parseItems(response, serverId);
+                  var items = normalizeLatestMediaItems(
+                    rawItems,
                     limit: targetLimit,
+                    hideWatched: hideWatched,
                   );
+                  if (hideWatched &&
+                      items.length < targetLimit &&
+                      rawItems.length >= fetchLimit &&
+                      fetchLimit < _maxItems) {
+                    fetchLimit = _maxItems;
+                    response = await session.client.itemsApi.getLatestItems(
+                      parentId: parentId,
+                      limit: fetchLimit,
+                      fields: _fields,
+                      enableImageTypes: _imageTypes,
+                      imageTypeLimit: _imageTypeLimit,
+                    );
+                    rawItems = _parseItems(response, serverId);
+                    items = normalizeLatestMediaItems(
+                      rawItems,
+                      limit: targetLimit,
+                      hideWatched: true,
+                    );
+                  }
                   if (items.length <= existingCount) {
                     _rowTotals[cacheKey] = items.length;
                   } else {
@@ -900,6 +1084,15 @@ class MultiServerRepository {
         }, label: 'loadMore ${row.rowType} from ${session.server.name}'),
       ),
     );
+    // Every server answered, so this page counts. Moving the offsets on and
+    // dropping the held-back playlists only now means a failed load tries the
+    // same pages again.
+    if (generation == _pagingGeneration) {
+      _rowOffsets.addAll(nextOffsets);
+      for (final session in sessions) {
+        _rowHeldBack.remove('${row.id}_${session.server.id}');
+      }
+    }
 
     final newItems = results.expand((e) => e).toList();
     if (newItems.isEmpty) return (row.items, row.totalCount);
@@ -909,9 +1102,17 @@ class MultiServerRepository {
 
     // Deduplicate unique items
     final seen = <String>{};
-    final uniqueCombined = combined
+    var uniqueCombined = combined
         .where((item) => seen.add('${item.serverId}_${item.id}'))
         .toList();
+    // Looked up once the servers have answered, so a slow lookup can't push a
+    // server past its time limit and lose its page.
+    if (row.rowType == HomeRowType.latestMedia) {
+      uniqueCombined = await withSeriesUserData(
+        uniqueCombined,
+        _itemsApiAmong(sessions),
+      );
+    }
 
     final List<AggregatedItem> sortedCombined;
     if (row.rowType == HomeRowType.playlists ||
@@ -935,7 +1136,7 @@ class MultiServerRepository {
                 : b.name.compareTo(a.name),
           );
         } else {
-          _sortAggregatedItems(
+          uniqueCombined = sortAggregatedItems(
             uniqueCombined,
             sortBy: sortBy,
             sortOrder: sortOrder,
@@ -988,7 +1189,7 @@ class MultiServerRepository {
           _ => _defaultSortOrder,
         };
 
-        sortedCombined = _sortAggregatedItems(
+        sortedCombined = sortAggregatedItems(
           uniqueCombined,
           sortBy: sortBy,
           sortOrder: sortOrder,
@@ -1039,7 +1240,7 @@ class MultiServerRepository {
       ),
     );
 
-    final all = _sortAggregatedItems(
+    final all = sortAggregatedItems(
       results.expand((e) => e).toList(growable: false),
       sortBy: sortBy,
       sortOrder: sortOrder,
@@ -1075,9 +1276,20 @@ class MultiServerRepository {
               'Type': 'CollectionFolder',
               if (lib.primaryImageAspectRatio != null)
                 'PrimaryImageAspectRatio': lib.primaryImageAspectRatio,
-              if (lib.imageTags != null) 'ImageTags': lib.imageTags,
-              if (lib.backdropImageTags != null)
-                'BackdropImageTags': lib.backdropImageTags,
+              // A merged library has no artwork of its own, so the card falls
+              // back to its first library's through the parent image fields.
+              if (lib.imageItemId case final imageId?) ...{
+                'PrimaryImageItemId': imageId,
+                'PrimaryImageTag': lib.imageTags?['Primary'],
+                'ParentThumbItemId': imageId,
+                'ParentThumbImageTag': lib.imageTags?['Thumb'],
+                'ParentBackdropItemId': imageId,
+                'ParentBackdropImageTags': lib.backdropImageTags,
+              } else ...{
+                if (lib.imageTags != null) 'ImageTags': lib.imageTags,
+                if (lib.backdropImageTags != null)
+                  'BackdropImageTags': lib.backdropImageTags,
+              },
             },
           ),
         )
@@ -1098,9 +1310,15 @@ class MultiServerRepository {
     final hasMultiple = sessions.length > 1;
     final rows = <HomeRow>[];
 
-    final mergeByType = GetIt.instance<UserPreferences>().get(
-      UserPreferences.mergeRecentRowsByType,
-    );
+    final prefs = GetIt.instance.isRegistered<UserPreferences>()
+        ? GetIt.instance<UserPreferences>()
+        : null;
+    final mergeByType =
+        prefs?.get(UserPreferences.mergeRecentRowsByType) ?? false;
+    final hideWatched =
+        prefs?.get(UserPreferences.hideWatchedInRecentRows) ?? false;
+    final foldsCopies = mergeByType && _mergesLibraries;
+    final fields = foldsCopies ? '$_fields,ProviderIds' : _fields;
     final groupedItems = <String, List<AggregatedItem>>{};
 
     for (final session in sessions) {
@@ -1127,26 +1345,53 @@ class MultiServerRepository {
           if (latestExcludes.contains(id)) continue;
 
           final name = view.name;
-          final fetchLimit = latestMediaFetchLimitForCollection(
+          var fetchLimit = latestMediaFetchLimitForCollection(
             collectionType,
             defaultLimit: _defaultLimit,
             maxLimit: _maxItems,
+            hideWatched: hideWatched,
           );
 
           try {
-            final latestResponse = await _withTimeout(
+            var latestResponse = await _withTimeout(
               () => session.client.itemsApi.getLatestItems(
                 parentId: id,
                 limit: fetchLimit,
-                fields: _fields,
+                fields: fields,
                 enableImageTypes: _imageTypes,
                 imageTypeLimit: _imageTypeLimit,
               ),
               label: 'latest $name from ${session.server.name}',
             );
 
-            final parsed = _parseItems(latestResponse, session.server.id);
+            var parsed = _parseItems(latestResponse, session.server.id);
             if (parsed.isEmpty) continue;
+
+            if (hideWatched &&
+                parsed.length >= fetchLimit &&
+                fetchLimit < _maxItems) {
+              final unwatchedItems = normalizeLatestMediaItems(
+                parsed,
+                collectionType: collectionType,
+                limit: _defaultLimit,
+                hideWatched: true,
+              );
+              if (unwatchedItems.length < _defaultLimit) {
+                fetchLimit = _maxItems;
+                latestResponse = await _withTimeout(
+                  () => session.client.itemsApi.getLatestItems(
+                    parentId: id,
+                    limit: fetchLimit,
+                    fields: fields,
+                    enableImageTypes: _imageTypes,
+                    imageTypeLimit: _imageTypeLimit,
+                  ),
+                  label: 'latest $name from ${session.server.name}',
+                );
+                parsed = _parseItems(latestResponse, session.server.id);
+                if (parsed.isEmpty) continue;
+              }
+            }
 
             // Merged rows are built once every server has answered, so the
             // items are only collected here.
@@ -1155,10 +1400,14 @@ class MultiServerRepository {
               continue;
             }
 
-            final items = normalizeLatestMediaItems(
-              parsed,
-              collectionType: collectionType,
-              limit: _defaultLimit,
+            final items = await withSeriesUserData(
+              normalizeLatestMediaItems(
+                parsed,
+                collectionType: collectionType,
+                limit: _defaultLimit,
+                hideWatched: hideWatched,
+              ),
+              (_) => session.client.itemsApi,
             );
             if (items.isEmpty) continue;
 
@@ -1213,10 +1462,18 @@ class MultiServerRepository {
         return 0;
       });
 
-      final items = normalizeLatestMediaItems(
+      final normalized = normalizeLatestMediaItems(
         allItems,
         collectionType: collectionType,
-        limit: _defaultLimit,
+        limit: foldsCopies ? _maxItems : _defaultLimit,
+        hideWatched: hideWatched,
+      );
+      // A title several servers hold shows once, carrying the rest as copies.
+      final items = await withSeriesUserData(
+        foldsCopies
+            ? foldCopies(normalized).take(_defaultLimit).toList()
+            : normalized,
+        _itemsApiAmong(sessions),
       );
       if (items.isEmpty) continue;
 
@@ -1239,6 +1496,14 @@ class MultiServerRepository {
 
     return rows;
   }
+
+  static ItemsApi? Function(String serverId) _itemsApiAmong(
+    List<ServerUserSession> sessions,
+  ) => (serverId) => sessions
+      .where((s) => s.server.id == serverId)
+      .firstOrNull
+      ?.client
+      .itemsApi;
 
   Future<T> _withTimeout<T>(
     Future<T> Function() fn, {
@@ -1305,9 +1570,10 @@ class MultiServerRepository {
     ServerUserSession session,
     Map<String, dynamic> response, {
     required List<String> includeItemTypes,
+    int? maxGenres,
   }) async {
     final rawItems = response['Items'] as List? ?? const [];
-    final genres = rawItems
+    final browsable = rawItems
         .whereType<Map>()
         .map((item) => item.cast<String, dynamic>())
         .where(
@@ -1315,7 +1581,8 @@ class MultiServerRepository {
             genre,
             normalizedItemTypes: includeItemTypes,
           ),
-        )
+        );
+    final genres = (maxGenres == null ? browsable : browsable.take(maxGenres))
         .toList(growable: false);
 
     if (genres.isEmpty) {
@@ -1414,71 +1681,7 @@ class MultiServerRepository {
     return withoutBlockedItems(items);
   }
 
-  List<AggregatedItem> _sortAggregatedItems(
-    List<AggregatedItem> items, {
-    required String sortBy,
-    required String sortOrder,
-  }) {
-    final sorted = List<AggregatedItem>.of(items);
-    if (sortBy == 'Random') {
-      sorted.shuffle();
-      return sorted;
-    }
-
-    int compare(AggregatedItem a, AggregatedItem b) {
-      switch (sortBy) {
-        case 'DateCreated':
-          return _compareNullableDate(
-            _parseDateCreated(a.rawData['DateCreated']),
-            _parseDateCreated(b.rawData['DateCreated']),
-          );
-        case 'PremiereDate':
-          return _compareNullableDate(a.premiereDate, b.premiereDate);
-        case 'CommunityRating':
-          return _compareNullableNum(a.communityRating, b.communityRating);
-        case 'CriticRating':
-          return _compareNullableNum(
-            a.criticRating?.toDouble(),
-            b.criticRating?.toDouble(),
-          );
-        case 'Runtime':
-        case 'RunTimeTicks':
-          return _compareNullableNum(
-            a.runTimeTicks?.toDouble(),
-            b.runTimeTicks?.toDouble(),
-          );
-        case 'ProductionYear':
-          return _compareNullableNum(
-            a.productionYear?.toDouble(),
-            b.productionYear?.toDouble(),
-          );
-        default:
-          return a.name.toLowerCase().compareTo(b.name.toLowerCase());
-      }
-    }
-
-    sorted.sort(compare);
-    if (sortOrder.toLowerCase() == 'descending') {
-      return sorted.reversed.toList(growable: false);
-    }
-    return sorted;
-  }
-
   static DateTime? _parseDateCreated(dynamic value) => parseServerDate(value);
-
-  static int _compareNullableDate(DateTime? a, DateTime? b) {
-    if (a == null && b == null) return 0;
-    if (a == null) return 1;
-    if (b == null) return -1;
-    return a.compareTo(b);
-  }
-
-  static int _compareNullableNum(double? a, double? b) {
-    if (a == null && b == null) return 0;
-    if (a == null) return 1;
-    if (b == null) return -1;
-    return a.compareTo(b);
-  }
 
   static int _compareByLastPlayed(AggregatedItem a, AggregatedItem b) {
     final aDate = a.rawData['UserData']?['LastPlayedDate'] as String? ?? '';

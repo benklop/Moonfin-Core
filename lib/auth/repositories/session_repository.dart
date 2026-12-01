@@ -25,9 +25,10 @@ import 'package:go_router/go_router.dart';
 import 'package:volume_controller/volume_controller.dart';
 import 'package:logger/logger.dart';
 import 'package:playback_core/playback_core.dart';
+import 'package:playback_silo/playback_silo.dart' show siloEndedOnServerMessage;
 import 'package:server_core/server_core.dart';
 import 'package:server_silo/server_silo.dart'
-    show SiloUsersApi, siloAccessChangedEvent;
+    show SiloTokens, SiloUsersApi, siloAccessChangedEvent;
 
 import '../../data/models/aggregated_item.dart';
 import '../../data/services/carplay_service.dart';
@@ -41,16 +42,20 @@ import '../../data/services/media_server_client_factory.dart';
 import '../services/silo_household.dart';
 import '../services/silo_token_storage.dart';
 import '../../data/services/achievements_service.dart';
+import '../../data/services/item_membership_service.dart';
 import '../../data/services/plex_tv_service.dart';
 import '../../data/services/plugin_sync_service.dart';
 import '../../data/services/push_messaging_service.dart';
 import '../../data/services/remote_search_session.dart';
 import '../../data/services/server_messages_service.dart';
+import '../../data/services/silo_playback_control_socket.dart';
 import '../../data/services/socket_handler.dart';
+import '../../playback/remote_media_notification_service.dart';
 import '../../data/services/user_data_sync.dart';
 import '../../di/modules/app_module.dart';
 import '../../di/modules/playback_module.dart';
 import '../../di/modules/server_module.dart';
+import '../../playback/media_kit_player_backend.dart';
 import '../../playback/native_apple_player_backend.dart';
 import '../../playback/audio_handler.dart';
 import '../../playback/headless_session_bootstrap.dart';
@@ -124,7 +129,13 @@ class SessionRepository {
   String? _activeServerId;
   String? _activeUserId;
   SessionState _state = SessionState.ready;
+  int _accountSelectionGeneration = 0;
+  int _accountChangesInProgress = 0;
   StreamSubscription<ServerWebSocketMessage>? _remoteCommandSubscription;
+
+  /// Silo's per-session control lane, for a Silo session playing from any
+  /// server. Made at the first sign-in.
+  SiloPlaybackControlSocket? _siloPlaybackControl;
   RemoteSearchSession? _remoteSearch;
   StreamSubscription<ServerWebSocketMessage>? _pluginEventSubscription;
   StreamSubscription<ServerWebSocketMessage>? _accessChangedSubscription;
@@ -163,6 +174,11 @@ class SessionRepository {
 
   String? get activeServerId => _activeServerId;
   String? get activeUserId => _activeUserId;
+
+  /// Changes when the current account starts changing. No selection is stable
+  /// while a switch or sign-out is in progress.
+  int? get accountSelectionGeneration =>
+      _accountChangesInProgress == 0 ? _accountSelectionGeneration : null;
 
   // save or clear the auto login target based on the chosen behavior.
   Future<void> applyAutoLoginForBehavior(UserSelectBehavior behavior) async {
@@ -244,6 +260,22 @@ class SessionRepository {
     String? username,
     String? password,
     bool validateToken = false,
+  }) => _whileChangingAccount(
+    () => _switchCurrentSession(
+      serverId: serverId,
+      userId: userId,
+      username: username,
+      password: password,
+      validateToken: validateToken,
+    ),
+  );
+
+  Future<bool> _switchCurrentSession({
+    required String serverId,
+    required String userId,
+    required String? username,
+    required String? password,
+    required bool validateToken,
   }) async {
     if (serverId != _activeServerId || userId != _activeUserId) {
       await _stopPlaybackForSessionChange();
@@ -253,6 +285,7 @@ class SessionRepository {
     _remoteNavigationGeneration++;
     _remoteSearch?.close();
     _pluginSyncService.resetState();
+    ItemMembershipService.instance.clearCache();
     if (GetIt.instance.isRegistered<AchievementsService>()) {
       GetIt.instance<AchievementsService>().reset();
     }
@@ -260,12 +293,13 @@ class SessionRepository {
       GetIt.instance<ServerMessagesService>().clear();
     }
 
-    final server = _serverRepository.getServer(serverId);
-    if (server == null) {
+    final stored = _serverRepository.getServer(serverId);
+    if (stored == null) {
       _logger.w('Server $serverId not found in stored servers');
       _setState(SessionState.ready);
       return false;
     }
+    final server = await _serverRepository.withCheckedType(stored);
 
     final users = _authStore.getUsers(serverId);
     final userIndex = users.indexWhere((u) => u.id == userId);
@@ -317,6 +351,8 @@ class SessionRepository {
       accessToken: accessToken,
       onEnded: () => _onSiloLoginEnded(serverId, userId, user.name),
     );
+    siloClientOf(client)?.onProfileProofRejected = () =>
+        _onSiloProofRejected(serverId, userId);
     client.userId = userId;
 
     // A stored token can be long dead, and everything past this point fires
@@ -331,6 +367,7 @@ class SessionRepository {
           _logger.w('Stored access token was rejected. Logging out.');
           // Point the teardown at this session so it removes the right
           // stored credentials.
+          _forgetUnrememberedPinOfActive();
           _activeServerId = serverId;
           _activeUserId = userId;
           await destroyCurrentSession(tokenKnownInvalid: true);
@@ -345,6 +382,9 @@ class SessionRepository {
     }
 
     setActiveServerClient(client);
+    if (GetIt.instance.isRegistered<RemoteMediaNotificationService>()) {
+      GetIt.instance<RemoteMediaNotificationService>().clearSessions();
+    }
     resetUserScopedSingletons();
     setActiveStreamResolver(client);
     _cancelSocketIdleTimer();
@@ -356,12 +396,16 @@ class SessionRepository {
       _socketHandler.connectTo(client);
     }
     _bindRemoteCommandHandling();
+    _bindSiloPlaybackControl();
     _bindCapabilityReporting(client);
     _bindPluginEventHandling(client);
     _bindAccessChanges(client);
     userDataSync.bindTo(_socketHandler.events, userId: userId);
     _refreshCarBrowseTree(signedIn: true);
 
+    if (serverId != _activeServerId || userId != _activeUserId) {
+      _forgetUnrememberedPinOfActive();
+    }
     _activeServerId = serverId;
     _activeUserId = userId;
 
@@ -458,22 +502,17 @@ class SessionRepository {
 
     await _pluginSyncService.syncOnLogin(client, serverId: serverId);
 
-    // Moonbase for Plex has no push or Seerr proxy, and unlike Silo, Plex has
-    // no requests of its own to set up.
-    if (client.serverType == ServerType.plex) return;
-
-    // Register the FCM token now that a session exists, and push the current
-    // notification prefs so defaults reach the plugin. Startup registration
-    // bails before login, so this is where closed-app push actually enrolls.
+    // Register the FCM token now that a session exists. This is where Firebase
+    // first starts, and only when the plugin can deliver push.
     if (PlatformDetection.isMobile) {
       try {
         if (GetIt.instance.isRegistered<PushMessagingService>()) {
           await GetIt.instance<PushMessagingService>()
               .registerWithCurrentToken();
         }
-        await _pluginSyncService.pushNotificationPrefs(client);
       } catch (_) {}
     }
+    await _pluginSyncService.syncNotificationPrefs(client);
 
     final seerrCameUp = await _pluginSyncService.configureSeerr(
       client,
@@ -522,9 +561,11 @@ class SessionRepository {
       }
 
       // init language prefs if not already set
-      if (serverUser.configuration != null) {
+      if (serverUser.configuration != null &&
+          GetIt.instance.isRegistered<UserPreferences>()) {
         GetIt.instance<UserPreferences>().initLanguagePrefs(
           serverUser.configuration!,
+          expectedProfileScope: '${serverId}_${user.id}',
         );
       }
     } on DioException catch (e) {
@@ -601,14 +642,18 @@ class SessionRepository {
       // A socket that dropped while the app sat idle is waiting out its
       // backoff, and the user is here now, so do not make them wait for it.
       _socketHandler.retryNow();
-      return;
+    } else {
+      _socketSuspended = false;
+      final serverId = _activeServerId;
+      if (serverId != null) {
+        final client = _clientFactory.getClientIfExists(serverId);
+        if (client != null) {
+          _socketHandler.connectTo(client);
+        }
+      }
     }
-    _socketSuspended = false;
-    final serverId = _activeServerId;
-    if (serverId == null) return;
-    final client = _clientFactory.getClientIfExists(serverId);
-    if (client != null) {
-      _socketHandler.connectTo(client);
+    if (GetIt.instance.isRegistered<RemoteMediaNotificationService>()) {
+      unawaited(GetIt.instance<RemoteMediaNotificationService>().refresh());
     }
   }
 
@@ -651,9 +696,16 @@ class SessionRepository {
   /// and a joined group or a live cast session needs it too.
   bool _shouldKeepSocketAlive() {
     final getIt = GetIt.instance;
-    if (getIt.isRegistered<PlaybackManager>() &&
-        getIt<PlaybackManager>().state.isPlaying) {
-      return true;
+    if (getIt.isRegistered<PlaybackManager>()) {
+      final manager = getIt<PlaybackManager>();
+      // A paused stream still shows on the server, and the server only
+      // offers remote control (Stop included) while the socket is open. A
+      // phone keeps a paused video loaded in the background indefinitely, so
+      // it still drops the socket to save battery.
+      if (manager.state.isPlaying ||
+          (!PlatformDetection.isMobile && manager.currentResolution != null)) {
+        return true;
+      }
     }
     if (getIt.isRegistered<SyncPlayManager>() &&
         getIt<SyncPlayManager>().state.groupId != null) {
@@ -661,6 +713,10 @@ class SessionRepository {
     }
     if (getIt.isRegistered<CastService>() &&
         getIt<CastService>().activeKindNotifier.value != null) {
+      return true;
+    }
+    if (getIt.isRegistered<RemoteMediaNotificationService>() &&
+        getIt<RemoteMediaNotificationService>().keepsSocketAlive) {
       return true;
     }
     return false;
@@ -675,6 +731,9 @@ class SessionRepository {
   /// refresh is unambiguous, since only a 401 on the refresh ends a session.
   void _onSiloLoginEnded(String serverId, String userId, String name) {
     if (_activeServerId != serverId || _activeUserId != userId) return;
+    // Ended by the removal's own sign-out: removeServer finishes it and the
+    // app stays on server select.
+    if (_removingServerId == serverId) return;
     _logger.w('Silo refused to renew the login. Signing out.');
     unawaited(() async {
       // The login was the whole account's: its other profiles can't act
@@ -686,6 +745,38 @@ class SessionRepository {
       );
     }());
   }
+
+  /// Silo no longer takes the active profile's PIN proof (its PIN was set,
+  /// changed or reset elsewhere). The proof goes, and the server's profiles
+  /// open, where picking the profile asks for the PIN again.
+  void _onSiloProofRejected(String serverId, String userId) {
+    if (_activeServerId != serverId || _activeUserId != userId) return;
+    final user = _authStore
+        .getUsers(serverId)
+        .where((u) => u.id == userId)
+        .firstOrNull;
+    if (user == null) return;
+    _logger.w('Silo refused the profile\'s PIN proof. Asking for the PIN.');
+    unawaited(() async {
+      try {
+        await _siloTokens.forgetProfileToken(user);
+      } catch (e) {
+        _logger.w('Forgetting the refused PIN proof failed: $e');
+      }
+      final silo = _clientFactory.getClientIfExists(serverId);
+      if (silo != null) siloClientOf(silo)?.profileToken = null;
+      _router.go('${Destinations.server}?serverId=$serverId');
+    }());
+  }
+
+  bool _hasOtherSignedInUser(String? serverId, String? userId) =>
+      _authStore.getServers().any(
+        (server) => _authStore.getUsers(server.id).any(
+          (u) =>
+              u.accessToken.isNotEmpty &&
+              !(u.serverId == serverId && u.id == userId),
+        ),
+      );
 
   /// The other stored profiles of [userId]'s Silo account on [serverId].
   /// Empty for Jellyfin and Emby users and for a lone profile.
@@ -708,13 +799,24 @@ class SessionRepository {
     }
   }
 
-  /// Whether the active user is a Silo profile with other profiles of its
-  /// account stored here, so "Sign out of the account" means more than
-  /// "Sign out".
-  bool get activeUserHasSiloSiblings {
+  /// How many other profiles of the active user's Silo account are stored
+  /// here. "Sign out" takes them too.
+  int get activeSiloSiblingCount {
     final serverId = _activeServerId;
-    return serverId != null &&
-        _siloSiblings(serverId, _activeUserId).isNotEmpty;
+    return serverId == null ? 0 : _siloSiblings(serverId, _activeUserId).length;
+  }
+
+  /// Leaving a Silo profile whose PIN is asked for every time locks it
+  /// again, however it is left: a switch, a sign-out or a rejected token.
+  void _forgetUnrememberedPinOfActive() {
+    final serverId = _activeServerId;
+    final userId = _activeUserId;
+    if (serverId == null || userId == null) return;
+    final user = _authStore
+        .getUsers(serverId)
+        .where((u) => u.id == userId)
+        .firstOrNull;
+    if (user != null) _siloTokens.forgetUnrememberedPin(user);
   }
 
   /// Signs the whole Silo account out on this device: every stored
@@ -743,7 +845,139 @@ class SessionRepository {
     } catch (_) {}
   }
 
-  Future<void> destroyCurrentSession({bool tokenKnownInvalid = false}) async {
+  String? _removingServerId;
+
+  /// Removes [serverId] with its saved users, and ends their logins on the
+  /// server in the background. The signed-in server is signed out of first,
+  /// as with Sign Out.
+  Future<void> removeServer(String serverId) async {
+    _removingServerId = serverId;
+    try {
+      if (_activeServerId == serverId) {
+        await destroyCurrentSession();
+      }
+    } finally {
+      _removingServerId = null;
+      final removed = _serverRepository.getServer(serverId);
+      // Read before the store entry goes. The sign-out above has already
+      // ended the signed-in login.
+      final logins = removed == null
+          ? const <(String, SiloTokens?)>[]
+          : _savedLogins(removed);
+      await _serverRepository.deleteServer(serverId);
+      if (removed != null && logins.isNotEmpty) {
+        unawaited(
+          _serverRepository.whileTrusted(
+            removed,
+            () => _endLogins(removed, logins),
+          ),
+        );
+      }
+    }
+  }
+
+  /// The logins saved for [server], each as its token and, for Silo, the
+  /// account's pair (its profiles share one). Jellyfin, Emby and
+  /// Audiobookshelf keep one access token per user. Plex has no server-side
+  /// sign-out. A token another saved server still holds (the same server
+  /// under a second address) is left alone, so that entry stays signed in.
+  List<(String, SiloTokens?)> _savedLogins(Server server) {
+    final List<(String, SiloTokens?)> logins = switch (server.serverType) {
+      ServerType.silo => [
+        for (final accountId in _authStore.getSiloAccountIds(server.id))
+          if (_siloTokens.read(server.id, accountId) case final pair?)
+            (pair.refreshToken, pair),
+      ],
+      ServerType.jellyfin ||
+      ServerType.emby ||
+      ServerType.audiobookshelf => [
+        for (final token in {
+          for (final user in _authStore.getUsers(server.id))
+            if (user.accessToken.isNotEmpty) user.accessToken,
+        })
+          (token, null),
+      ],
+      ServerType.plex => const [],
+    };
+    if (logins.isEmpty) return logins;
+    final elsewhere = _tokensElsewhere(server.id);
+    return [
+      for (final login in logins)
+        if (!elsewhere.contains(login.$1)) login,
+    ];
+  }
+
+  /// The tokens the saved servers other than [serverId] hold: each user's
+  /// access token and each Silo account's refresh token.
+  Set<String> _tokensElsewhere(String serverId) => {
+    for (final other in _authStore.getServers())
+      if (other.id != serverId) ...[
+        for (final user in _authStore.getUsers(other.id)) user.accessToken,
+        for (final accountId in _authStore.getSiloAccountIds(other.id))
+          ?_siloTokens.read(other.id, accountId)?.refreshToken,
+      ],
+  }..remove('');
+
+  /// Whether another saved server holds [userId]'s login on [serverId], so
+  /// ending it there would sign that entry out too.
+  bool _loginHeldElsewhere(String serverId, String userId) {
+    final user = _authStore
+        .getUsers(serverId)
+        .where((u) => u.id == userId)
+        .firstOrNull;
+    if (user == null) return false;
+    final accountId = user.siloAccountId;
+    final token = accountId == null
+        ? user.accessToken
+        : _siloTokens.read(serverId, accountId)?.refreshToken ?? '';
+    return token.isNotEmpty && _tokensElsewhere(serverId).contains(token);
+  }
+
+  /// Signs [logins] out on [server], each on a client of its own so nothing
+  /// is saved back for the removed server. Best effort: a server that is off
+  /// or slow only costs the wait, and the login stays valid there.
+  ///
+  /// The stored pair is gone by now, so the pair read before the removal is
+  /// set directly rather than through [SiloTokenStorage.putLogin].
+  Future<void> _endLogins(
+    Server server,
+    List<(String, SiloTokens?)> logins,
+  ) async {
+    Future<void> end((String, SiloTokens?) login) async {
+      MediaServerClient? client;
+      try {
+        client = _clientFactory.createStandaloneClient(
+          serverId: server.id,
+          serverType: server.serverType,
+          baseUrl: server.address,
+        );
+        final (token, pair) = login;
+        if (pair != null) {
+          siloClientOf(client)!.session.setTokens(pair);
+        } else {
+          client.accessToken = token;
+        }
+        await client.authApi.logout().timeout(logoutTimeout);
+      } catch (e) {
+        _logger.w('Ending a saved login of removed server ${server.id}: $e');
+      } finally {
+        client?.dispose();
+      }
+    }
+
+    await Future.wait(logins.map(end));
+  }
+
+  /// How long a sign-out waits on the server's logout.
+  static const logoutTimeout = Duration(seconds: 5);
+
+  Future<void> destroyCurrentSession({bool tokenKnownInvalid = false}) =>
+      _whileChangingAccount(
+        () => _destroyCurrentSession(tokenKnownInvalid: tokenKnownInvalid),
+      );
+
+  Future<void> _destroyCurrentSession({required bool tokenKnownInvalid}) async {
+    _forgetUnrememberedPinOfActive();
     await _stopPlaybackForSessionChange();
     _remoteVolumeGeneration++;
     _remoteNavigationGeneration++;
@@ -759,12 +993,15 @@ class SessionRepository {
     if (PlatformDetection.isMobile && !tokenKnownInvalid) {
       try {
         if (GetIt.instance.isRegistered<PushMessagingService>()) {
-          await GetIt.instance<PushMessagingService>().unregister();
+          await GetIt.instance<PushMessagingService>().unregister(
+            deleteToken: !_hasOtherSignedInUser(serverId, userId),
+          );
         }
       } catch (_) {}
     }
 
     _pluginSyncService.resetState();
+    ItemMembershipService.instance.clearCache();
     if (GetIt.instance.isRegistered<SiloWatchPartyManager>()) {
       GetIt.instance<SiloWatchPartyManager>().onSessionChanged(
         signedOut: true,
@@ -783,15 +1020,28 @@ class SessionRepository {
     // last profile too (AuthenticationStore.removeUser).
     final keepsSiloLogin =
         serverId != null && _siloSiblings(serverId, userId).isNotEmpty;
-    if (serverId != null && !tokenKnownInvalid && !keepsSiloLogin) {
+    final signedOut = serverId == null
+        ? null
+        : _clientFactory.getClientIfExists(serverId);
+    // A login another saved server holds stays valid, so that entry stays
+    // signed in. Checked only when a logout would be sent.
+    bool heldElsewhere() =>
+        serverId != null &&
+        userId != null &&
+        _loginHeldElsewhere(serverId, userId);
+    if (!tokenKnownInvalid && !keepsSiloLogin && !heldElsewhere()) {
       try {
-        final client = _clientFactory.getClientIfExists(serverId);
-        await client?.authApi.logout();
+        // An unreachable server doesn't hold up the sign-out. Past the wait,
+        // the login may stay valid there.
+        await signedOut?.authApi.logout().timeout(logoutTimeout);
       } catch (_) {}
     }
 
     _remoteCommandSubscription?.cancel();
     _remoteCommandSubscription = null;
+    // The lane outlives the sign-in: only a session on the server signed
+    // out of loses it (its stop normally closes it already).
+    if (signedOut != null) _siloPlaybackControl?.forget(signedOut);
     _pluginEventSubscription?.cancel();
     _pluginEventSubscription = null;
     _accessChangedSubscription?.cancel();
@@ -799,6 +1049,9 @@ class SessionRepository {
     _socketConnectionSubscription?.cancel();
     _socketConnectionSubscription = null;
     userDataSync.reset();
+    if (GetIt.instance.isRegistered<RemoteMediaNotificationService>()) {
+      GetIt.instance<RemoteMediaNotificationService>().clearSessions();
+    }
     _socketHandler.disconnect();
 
     if (serverId != null) {
@@ -853,6 +1106,16 @@ class SessionRepository {
     } catch (_) {}
   }
 
+  Future<T> _whileChangingAccount<T>(Future<T> Function() change) async {
+    _accountSelectionGeneration++;
+    _accountChangesInProgress++;
+    try {
+      return await change();
+    } finally {
+      _accountChangesInProgress--;
+    }
+  }
+
   void _setState(SessionState state) {
     _state = state;
     _stateController.add(state);
@@ -869,6 +1132,69 @@ class SessionRepository {
     );
   }
 
+  /// Silo sends an administrator's message, pause, resume and stop on a lane
+  /// of the playing session rather than on the events socket. It runs through
+  /// the same handling as a Jellyfin remote. Not tied to the events socket or
+  /// to the signed-in server: it is open only while a Silo session plays, on
+  /// the server that session is on, so a title from another signed-in server
+  /// gets its lane too.
+  void _bindSiloPlaybackControl() {
+    _siloPlaybackControl ??= SiloPlaybackControlSocket.forApp(
+      handle: (message) {
+        // In a watch party the room's controls take pause and resume, and a
+        // guest of a host-only room can't: say so rather than `completed`.
+        // Only that room's interceptor refuses; a cast or SyncPlay one
+        // carries the action on.
+        if (message is PlaystateMessage &&
+            message.command.toLowerCase() != 'stop' &&
+            GetIt.instance.isRegistered<PlaybackManager>() &&
+            GetIt.instance<PlaybackManager>().hasTransportInterceptor &&
+            GetIt.instance.isRegistered<SiloWatchPartyManager>() &&
+            GetIt.instance<SiloWatchPartyManager>().blocksTransport) {
+          throw StateError('Transport belongs to the watch party');
+        }
+        return _handleRemoteCommand(message);
+      },
+      terminate: (sessionId, reason) async {
+        if (!GetIt.instance.isRegistered<PlaybackManager>()) return;
+        // Like a remote Stop, it outdates any PlayNow still on its way.
+        _remoteNavigationGeneration++;
+        await GetIt.instance<PlaybackManager>().endSessionByServer(
+          sessionId,
+          reason == null
+              ? siloEndedOnServerMessage
+              : '$siloEndedOnServerMessage\n$reason',
+        );
+      },
+      // An admin's stop with a reason: the remote Stop runs as usual (sheets
+      // closed, player dismissed, position reported), then the reason is
+      // shown the way a server message is, so it lands with no player
+      // screen left to show it. In the foreground it shows in the app, so it
+      // doesn't depend on notification permission. Showing it doesn't hold
+      // up or fail the stop.
+      stopWithReason: (sessionId, reason) async {
+        await _handleRemoteCommand(const PlaystateMessage(command: 'Stop'));
+        unawaited(
+          _showRemoteMessage(
+            reason,
+            currentAppLocalizations().siloPlaybackStoppedOnServer,
+            inAppInForeground: true,
+          ).catchError((Object error) {
+            _logger.w('Showing a Silo stop reason failed: $error');
+          }),
+        );
+      },
+      // A replan clears the resolution until the new one is up, but the
+      // player still streams from its session.
+      playedHere: (sessionId) {
+        if (!GetIt.instance.isRegistered<PlaybackManager>()) return false;
+        final manager = GetIt.instance<PlaybackManager>();
+        return manager.currentResolution?.playSessionId == sessionId ||
+            manager.ownedPlaySessionId == sessionId;
+      },
+    );
+  }
+
   /// A server that restarts forgets every session it held, and the one it
   /// builds for the next request carries no capabilities, which is what makes
   /// it refuse remote control. Saying them again on each connect is what puts
@@ -878,6 +1204,9 @@ class SessionRepository {
     _socketConnectionSubscription = _socketHandler.connections.listen(
       (_) => unawaited(_reportRemoteCapabilities(client)),
     );
+    if (GetIt.instance.isRegistered<RemoteMediaNotificationService>()) {
+      unawaited(GetIt.instance<RemoteMediaNotificationService>().refresh());
+    }
   }
 
   // Plugin events pushed over the session websocket (Emby transport) get
@@ -972,7 +1301,7 @@ class SessionRepository {
   }
 
   Future<void> _setLocalVolume(PlaybackManager manager, double volume) async {
-    final clamped = volume.clamp(0, 100).toDouble();
+    final clamped = volume.clamp(0, maxPlayerVolume).toDouble();
     final backend = manager.backend;
     if (backend == null) return;
     if (PlatformDetection.isMobile) {
@@ -1088,6 +1417,15 @@ class SessionRepository {
       return;
     }
 
+    final command = message.playCommand.toLowerCase();
+    final queuesOnly =
+        command == 'playnext' || command == 'playlast' || command == 'enqueue';
+    // A command that starts playback takes its turn on arrival, before its
+    // items load, so a Stop sent after it outdates it even while they load.
+    final generation = queuesOnly
+        ? _remoteNavigationGeneration
+        : ++_remoteNavigationGeneration;
+
     final loaded = await Future.wait(
       message.itemIds.map((itemId) async {
         try {
@@ -1110,11 +1448,10 @@ class SessionRepository {
 
     final startIndex = message.startIndex.clamp(0, items.length - 1).toInt();
     final manager = GetIt.instance<PlaybackManager>();
-    final command = message.playCommand.toLowerCase();
 
     switch (command) {
       case 'playnow':
-        await _playRemoteItems(manager, items, startIndex, message);
+        await _playRemoteItems(manager, items, startIndex, message, generation);
         break;
       case 'playnext':
         for (final item in items.reversed) {
@@ -1126,18 +1463,21 @@ class SessionRepository {
         manager.queueService.addItems(items);
         break;
       default:
-        await _playRemoteItems(manager, items, startIndex, message);
+        await _playRemoteItems(manager, items, startIndex, message, generation);
         break;
     }
   }
 
+  /// Plays [items] for a remote command that took [generation] on arrival,
+  /// unless a newer remote command took over while its items loaded.
   Future<void> _playRemoteItems(
     PlaybackManager manager,
     List<AggregatedItem> items,
     int startIndex,
     PlayMessage message,
+    int generation,
   ) async {
-    _remoteNavigationGeneration++;
+    if (generation != _remoteNavigationGeneration) return;
     _remoteSearch?.close();
     final item = items[startIndex];
     final isLiveTv = _isLiveTvItem(item);
@@ -1147,7 +1487,7 @@ class SessionRepository {
           )
         : true;
 
-    _ensurePlayerRouteForItem(item);
+    if (!await _ensurePlayerRouteForItem(item, generation)) return;
     await manager.playItems(
       items,
       startIndex: startIndex,
@@ -1171,11 +1511,31 @@ class SessionRepository {
         item.rawData['TimerId'] != null;
   }
 
-  void _ensurePlayerRouteForItem(AggregatedItem item) {
-    final currentPath = appRouter.routerDelegate.currentConfiguration.uri.path;
+  /// Opens the player [item] plays in, unless one is already open. Returns
+  /// false when a newer remote command took over while Live TV was closing.
+  Future<bool> _ensurePlayerRouteForItem(
+    AggregatedItem item,
+    int generation,
+  ) async {
+    // A pushed player leaves the configuration's uri on the page under it, so
+    // only the top route shows a player already open. Reading the uri pushed a
+    // second player, which a later Stop left behind empty.
+    final currentPath = _remoteRoutePath;
     if (currentPath == Destinations.videoPlayer ||
         currentPath == Destinations.audioPlayer) {
-      return;
+      return true;
+    }
+    if (currentPath == Destinations.liveTvPlayer) {
+      // Pushed over Live TV, the new player left it underneath for Stop to
+      // uncover. Live TV stops the manager when its page goes, so it has to be
+      // gone before the new item starts or it would stop that one too.
+      final liveTv = _closeDialogsAbovePage();
+      _leaveTopPage();
+      if (liveTv != null) {
+        await liveTv.completed;
+        await WidgetsBinding.instance.endOfFrame;
+      }
+      if (generation != _remoteNavigationGeneration) return false;
     }
 
     final mediaType = item.rawData['MediaType'] as String?;
@@ -1185,9 +1545,32 @@ class SessionRepository {
         item.type == 'AudioBook' ||
         mediaType == 'Audio';
 
-    appRouter.push(
+    _router.push(
       isAudio ? Destinations.audioPlayer : Destinations.videoPlayer,
     );
+    return true;
+  }
+
+  /// Closes any dialog above the top page and returns that page, so a later
+  /// step can tell it is still the same page and not just one at its path.
+  PageRoute<dynamic>? _closeDialogsAbovePage() {
+    PageRoute<dynamic>? page;
+    _router.routerDelegate.navigatorKey.currentState?.popUntil((route) {
+      if (route is! PageRoute) return false;
+      page = route;
+      return true;
+    });
+    return page;
+  }
+
+  /// Leaves the top page the way the viewer's own Back would, or goes home
+  /// when nothing is under it.
+  void _leaveTopPage() {
+    if (_router.canPop()) {
+      _router.pop();
+    } else {
+      _router.go(Destinations.home);
+    }
   }
 
   Future<void> _handlePlaystateMessage(PlaystateMessage message) async {
@@ -1199,7 +1582,7 @@ class SessionRepository {
       case 'play':
         await manager.resume();
       case 'stop':
-        await manager.stop(userInitiated: false);
+        await _stopRemotePlayback(manager);
       case 'seek':
         final seek = _durationFromTicks(message.seekPositionTicks);
         if (seek != null) {
@@ -1224,6 +1607,43 @@ class SessionRepository {
       default:
         break;
     }
+  }
+
+  /// Screens that show what the playback manager plays, and so are left empty
+  /// once it stops.
+  static const _remoteStopPlayerRoutes = {
+    Destinations.videoPlayer,
+    Destinations.audioPlayer,
+    Destinations.liveTvPlayer,
+  };
+
+  /// Stops playback and leaves its player the way the viewer's own Back would,
+  /// so a remote Stop doesn't strand an empty player on screen. Any other page
+  /// stays where it is.
+  Future<void> _stopRemotePlayback(PlaybackManager manager) async {
+    // Stop outdates any PlayNow still on its way, even one that left Live TV
+    // for the page under it and has not opened its player yet.
+    final generation = ++_remoteNavigationGeneration;
+    if (!_remoteStopPlayerRoutes.contains(_remoteRoutePath)) {
+      await manager.stop(userInitiated: false);
+      return;
+    }
+    final player = _closeDialogsAbovePage();
+    final backend = manager.backend;
+    if (OverlaySheetController.hasOpenSheet) {
+      await OverlaySheetController.closeAllSheets();
+    }
+    // A PlayNow while the sheets closed started something this Stop predates.
+    if (generation != _remoteNavigationGeneration) return;
+    await manager.stop(userInitiated: false);
+    if (generation != _remoteNavigationGeneration) return;
+    if (backend is NativeApplePlayerBackend) await backend.dismissPlayer();
+    if (generation != _remoteNavigationGeneration) return;
+    // The player may have closed itself while playback stopped, or the viewer
+    // may have left it, even for another player at the same path.
+    if (!_remoteStopPlayerRoutes.contains(_remoteRoutePath)) return;
+    if (player != null && !player.isCurrent) return;
+    _leaveTopPage();
   }
 
   /// Moves playback by the same amount this device's own skip buttons use, so
@@ -1414,22 +1834,60 @@ class SessionRepository {
   /// Shows a message another client sent to this one. It takes the system
   /// notification where the device has them and an in-app banner where it
   /// doesn't, so a message the sender saw go through always lands somewhere.
-  Future<void> _showRemoteMessage(String text, String? header) async {
-    final delivered = await GetIt.instance<DownloadNotificationService>()
-        .showRemoteMessage(text: text, header: header);
+  ///
+  /// [inAppInForeground] skips the notification while the app is in the
+  /// foreground, for a message that must be seen even where notifications
+  /// are turned off.
+  Future<void> _showRemoteMessage(
+    String text,
+    String? header, {
+    bool inAppInForeground = false,
+  }) async {
+    // The Apple native player sits above every Flutter page, so while it is
+    // on screen a message drawn by Flutter would be hidden behind the video:
+    // the player's own alert shows it. In the background a notification is
+    // tried first, and the alert waits for the viewer where there is none
+    // (tvOS has no notifications).
+    final backend = GetIt.instance.isRegistered<PlaybackManager>()
+        ? GetIt.instance<PlaybackManager>().backend
+        : null;
+    final nativePlayer = backend is NativeApplePlayerBackend &&
+            backend.isPlayerOnScreen
+        ? backend
+        : null;
+    final background = switch (WidgetsBinding.instance.lifecycleState) {
+      AppLifecycleState.paused ||
+      AppLifecycleState.hidden ||
+      AppLifecycleState.detached => true,
+      _ => false,
+    };
+    final l10n = currentAppLocalizations();
+    final title = (header != null && header.trim().isNotEmpty)
+        ? header.trim()
+        : l10n.serverMessagesNotificationTitle;
+    Future<void> showOnPlayer(NativeApplePlayerBackend player) =>
+        player.showMessage(
+          text.trim(),
+          title: title,
+          closeLabel: l10n.close,
+        );
+
+    if (nativePlayer != null && !background) {
+      await showOnPlayer(nativePlayer);
+      return;
+    }
+    final delivered = !(inAppInForeground && !background) &&
+        await GetIt.instance<DownloadNotificationService>()
+            .showRemoteMessage(text: text, header: header);
     if (delivered) return;
+    if (nativePlayer != null) {
+      await showOnPlayer(nativePlayer);
+      return;
+    }
 
     final context = appRouter.routerDelegate.navigatorKey.currentContext;
     if (context == null || !context.mounted) return;
-    final l10n = currentAppLocalizations();
-    FloatingNotification.show(
-      context,
-      (header != null && header.trim().isNotEmpty)
-          ? header.trim()
-          : l10n.serverMessagesNotificationTitle,
-      text.trim(),
-      null,
-    );
+    FloatingNotification.show(context, title, text.trim(), null);
   }
 
   void dispose() {
@@ -1438,6 +1896,8 @@ class SessionRepository {
     _remoteKeys.releaseAll();
     _remoteSearch?.close();
     _remoteCommandSubscription?.cancel();
+    _siloPlaybackControl?.dispose();
+    _siloPlaybackControl = null;
     _pluginEventSubscription?.cancel();
     _accessChangedSubscription?.cancel();
     _stateController.close();

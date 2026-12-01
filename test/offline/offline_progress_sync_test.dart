@@ -542,6 +542,7 @@ void main() {
     late HttpServer ping;
     late _MockConnectivity connectivity;
     var probes = 0;
+    var pingAnswers = true;
 
     setUp(() async {
       // The reporter is on iOS. flutter_test reports Android, where a null
@@ -552,10 +553,12 @@ void main() {
       HttpOverrides.global = null;
       await GetIt.instance.reset();
       probes = 0;
+      pingAnswers = true;
       ping = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
       ping.listen((request) async {
         probes++;
-        request.response.statusCode = HttpStatus.ok;
+        request.response.statusCode =
+            pingAnswers ? HttpStatus.ok : HttpStatus.serviceUnavailable;
         await request.response.close();
       });
       connectivity = _MockConnectivity();
@@ -648,10 +651,13 @@ void main() {
       await signIn(service, server, 'server-a');
       await Future<void>.delayed(const Duration(milliseconds: 100));
 
+      // The server is on another machine, so losing the network cuts it off.
+      pingAnswers = false;
       flips.add([ConnectivityResult.none]);
       await Future<void>.delayed(const Duration(milliseconds: 50));
       expect(service.canReachServer, isFalse);
       await repo.updatePlaybackPosition('m', 40 * _min);
+      pingAnswers = true;
       flips.add([ConnectivityResult.wifi]);
       await until(() async => await localSynced('m'));
 

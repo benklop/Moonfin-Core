@@ -48,6 +48,107 @@ void main() {
     });
   });
 
+  group('GameMenuChordDetector', () {
+    late List<Object?> passthrough;
+    late int menuOpens;
+    late GameMenuChordDetector detector;
+
+    setUp(() {
+      passthrough = [];
+      menuOpens = 0;
+      detector = GameMenuChordDetector(
+        onOpenMenu: () => menuOpens++,
+        onPassThrough: (isStart, pressed) =>
+            passthrough.add((isStart, pressed)),
+      );
+    });
+
+    testWidgets('a quick Start tap pulses Start at the core', (tester) async {
+      detector.start(true);
+      detector.start(false);
+      expect(menuOpens, 0);
+      expect(passthrough, [(true, false)]);
+    });
+
+    testWidgets('holding Start past the threshold opens the menu, unpulsed',
+        (tester) async {
+      detector.start(true);
+      expect(detector.isStartHeld, isTrue);
+      await tester.pump(kGameMenuHoldDuration);
+      expect(menuOpens, 1);
+      detector.start(false);
+      expect(passthrough, isEmpty);
+    });
+
+    testWidgets('Select during the Start hold opens the menu at once',
+        (tester) async {
+      detector.start(true);
+      detector.select(true);
+      expect(menuOpens, 1);
+      detector.select(false);
+      detector.start(false);
+      expect(passthrough, isEmpty);
+    });
+
+    testWidgets('Select alone is relayed to the core, both edges', (
+      tester,
+    ) async {
+      detector.select(true);
+      detector.select(false);
+      expect(menuOpens, 0);
+      expect(passthrough, [(false, true), (false, false)]);
+    });
+
+    testWidgets('Select before Start falls back to the Start hold', (
+      tester,
+    ) async {
+      detector.select(true);
+      detector.start(true);
+      expect(menuOpens, 0);
+      await tester.pump(kGameMenuHoldDuration);
+      expect(menuOpens, 1);
+      detector.start(false);
+      detector.select(false);
+      // Only the lone Select press went to the core before the hold fired.
+      expect(passthrough, [(false, true), (false, false)]);
+    });
+
+    testWidgets('Home opens the menu on press without a hold', (tester) async {
+      detector.home(true);
+      expect(menuOpens, 1);
+      detector.home(false);
+      expect(menuOpens, 1);
+    });
+
+    testWidgets('a chord released early never pulses either button', (
+      tester,
+    ) async {
+      detector.start(true);
+      detector.select(true);
+      detector.select(false);
+      detector.start(false);
+      expect(menuOpens, 1);
+      expect(passthrough, isEmpty);
+    });
+
+    testWidgets('reset spends a pending hold so its release is silent', (
+      tester,
+    ) async {
+      detector.start(true);
+      detector.reset();
+      detector.start(false);
+      expect(menuOpens, 0);
+      expect(passthrough, isEmpty);
+    });
+
+    testWidgets('repeated edges do not re-trigger', (tester) async {
+      detector.select(true);
+      detector.select(true);
+      detector.select(false);
+      expect(passthrough, [(false, true), (false, false)]);
+    });
+  });
+
   group('wrapGamePlaybackMenuSelection', () {
     test('wraps forward and backward through index-driven menus', () {
       expect(wrapGamePlaybackMenuSelection(2, 1, 3), 0);

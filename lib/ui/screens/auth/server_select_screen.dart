@@ -50,7 +50,12 @@ class _ServerSelectScreenState extends State<ServerSelectScreen> {
   final _authStore = GetIt.instance<AuthenticationStore>();
   final _authPrefs = GetIt.instance<AuthenticationPreferences>();
   final _deviceInfo = GetIt.instance<DeviceInfo>();
+  bool _removingServer = false;
   final _discoveryService = ServerDiscoveryService();
+  // Separate nodes, because a node handed from a tile to the button keeps the
+  // tile's key handler, which the button has none of its own to replace
+  final _firstServerFocus = FocusNode(debugLabel: 'serverSelectFirstServer');
+  final _addServerFocus = FocusNode(debugLabel: 'serverSelectAddServer');
   StreamSubscription<ServerAdditionState>? _additionSub;
   StreamSubscription<DiscoveredServer>? _discoverySub;
 
@@ -142,8 +147,24 @@ class _ServerSelectScreenState extends State<ServerSelectScreen> {
     _startDiscovery();
   }
 
+  /// A remote's select key does nothing until something holds focus, so the
+  /// first entry takes it. Autofocus isn't used because a rebuilt autofocus
+  /// node pulls focus back from a dialog or sheet open over the page.
+  void _focusFirstIfIdle() {
+    if (!mounted) return;
+    final first = _serverRepo.servers.isEmpty
+        ? _addServerFocus
+        : _firstServerFocus;
+    final current = FocusManager.instance.primaryFocus;
+    if (current == null || first.ancestors.contains(current)) {
+      first.requestFocus();
+    }
+  }
+
   @override
   void dispose() {
+    _firstServerFocus.dispose();
+    _addServerFocus.dispose();
     _addressController.dispose();
     _additionSub?.cancel();
     _discoverySub?.cancel();
@@ -154,6 +175,12 @@ class _ServerSelectScreenState extends State<ServerSelectScreen> {
     await _serverRepo.loadStoredServers();
     if (mounted) {
       setState(() {});
+      // Waits for the saved servers so the first one can take focus
+      if (PlatformDetection.isTV) {
+        WidgetsBinding.instance.addPostFrameCallback(
+          (_) => _focusFirstIfIdle(),
+        );
+      }
     }
     await _autoConnectConfiguredServer();
   }
@@ -384,12 +411,22 @@ class _ServerSelectScreenState extends State<ServerSelectScreen> {
               ? l10n.untrustedServerCertificate
               : l10n.unableToConnectToServer;
         });
-        _maybeOpenWebDiagnosticsForFailure(
-          targetUrl: targetUrl,
-          errorType: lastErrorType,
-          statusCode: lastStatusCode,
-          message: lastErrorMessage,
-        );
+        void openDiagnostics() {
+          _maybeOpenWebDiagnosticsForFailure(
+            targetUrl: targetUrl,
+            errorType: lastErrorType,
+            statusCode: lastStatusCode,
+            message: lastErrorMessage,
+          );
+        }
+
+        // The dialog still checks the address for Plex after this, so the
+        // diagnostics wait until it closes without a server.
+        if (_isAddDialogOpen) {
+          _diagnosticsAfterDialog = openDiagnostics;
+          return;
+        }
+        openDiagnostics();
     }
   }
 
@@ -437,7 +474,12 @@ class _ServerSelectScreenState extends State<ServerSelectScreen> {
   }
 
   Future<void> _deleteServer(Server server) async {
+    // Signing out of the removed server can take a moment, and a second
+    // long-press meanwhile would start another removal.
+    if (_removingServer) return;
     final l10n = AppLocalizations.of(context);
+    // Read before the dialog takes focus and hands it back a microtask later
+    final tileHadFocus = _firstServerFocus.hasFocus;
     final confirmed = await showFocusRestoringDialog<bool>(
       context: context,
       builder: (ctx) => AlertDialog.adaptive(
@@ -450,8 +492,20 @@ class _ServerSelectScreenState extends State<ServerSelectScreen> {
       ),
     );
     if (confirmed == true) {
-      await _serverRepo.deleteServer(server.id);
-      if (mounted) setState(() {});
+      _removingServer = true;
+      try {
+        await _sessionRepo.removeServer(server.id);
+      } finally {
+        _removingServer = false;
+      }
+      if (!mounted) return;
+      setState(() {});
+      // Removing the last tile drops its focus, so hand it to Add Server
+      if (tileHadFocus && _serverRepo.servers.isEmpty) {
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (mounted) _addServerFocus.requestFocus();
+        });
+      }
     }
   }
 
@@ -524,7 +578,11 @@ class _ServerSelectScreenState extends State<ServerSelectScreen> {
               ).textTheme.titleSmall?.copyWith(fontWeight: FontWeight.bold),
             ),
             const SizedBox(height: 8),
-            ...servers.map((server) => _buildSavedServerTile(server)),
+            for (var i = 0; i < servers.length; i++)
+              _buildSavedServerTile(
+                servers[i],
+                focusNode: i == 0 ? _firstServerFocus : null,
+              ),
             const SizedBox(height: 20),
           ],
           Text(
@@ -596,6 +654,7 @@ class _ServerSelectScreenState extends State<ServerSelectScreen> {
                 actions.add(
                   AddServerButton(
                     onPressed: _isConnecting ? null : _showAddServerDialog,
+                    focusNode: _addServerFocus,
                   ),
                 );
               }
@@ -641,11 +700,17 @@ class _ServerSelectScreenState extends State<ServerSelectScreen> {
     );
   }
 
-  Widget _buildSavedServerTile(Server server) {
+  Widget _buildSavedServerTile(Server server, {FocusNode? focusNode}) {
     return Padding(
       padding: const EdgeInsets.only(bottom: 4),
       child: _FocusableTile(
-        onTap: () => context.go('${Destinations.server}?serverId=${server.id}'),
+        focusNode: focusNode,
+        onTap: () {
+          // Opening a server while one is being removed could sign in
+          // before the removal's sign-out ends.
+          if (_removingServer) return;
+          context.go('${Destinations.server}?serverId=${server.id}');
+        },
         onLongPress: () => _deleteServer(server),
         child: Row(
           children: [
@@ -723,10 +788,12 @@ class _ServerSelectScreenState extends State<ServerSelectScreen> {
   }
 
   bool _isAddDialogOpen = false;
+  VoidCallback? _diagnosticsAfterDialog;
 
   Future<void> _showAddServerDialog() async {
     if (_isAddDialogOpen) return;
     _isAddDialogOpen = true;
+    _diagnosticsAfterDialog = null;
     final defaultAddress = _webDefaultServerUrl;
     _addressController.text = defaultAddress ?? '';
     _addressController.selection = TextSelection.collapsed(
@@ -759,6 +826,7 @@ class _ServerSelectScreenState extends State<ServerSelectScreen> {
       case null:
         // The dialog may have saved or removed a server.
         setState(() {});
+        _diagnosticsAfterDialog?.call();
     }
   }
 }
@@ -767,11 +835,13 @@ class _FocusableTile extends StatefulWidget {
   final Widget child;
   final VoidCallback? onTap;
   final VoidCallback? onLongPress;
+  final FocusNode? focusNode;
 
   const _FocusableTile({
     required this.child,
     required this.onTap,
     this.onLongPress,
+    this.focusNode,
   });
 
   @override
@@ -859,6 +929,7 @@ class _FocusableTileState extends State<_FocusableTile> {
       color: _focused ? _kAccent.withValues(alpha: 0.18) : _tileIdleColor(),
       borderRadius: radius,
       child: Focus(
+        focusNode: widget.focusNode,
         onFocusChange: (f) {
           if (!f) {
             _clearSelectKeyState();

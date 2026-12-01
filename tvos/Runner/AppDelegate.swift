@@ -1,5 +1,6 @@
 import Flutter
 import GameController
+import TVServices
 import UIKit
 
 /// Hosts the Flutter view so a game controller can be kept away from the UI.
@@ -39,11 +40,12 @@ final class GamepadNavigationHostViewController: GCEventViewController {
 class AppDelegate: FlutterAppDelegate {
     private var nativeApplePlayerChannel: NativeApplePlayerChannel?
     private var aetherVideoChannel: AetherVideoChannel?
-    private var topShelfChannel: TopShelfChannel?
+    fileprivate var topShelfChannel: TopShelfChannel?
     private var previewChannel: AppleTvPreviewChannel?
     private var systemChannel: AppleTvSystemChannel?
     private var audioChannel: AppleTvAudioChannel?
     private var themeMusicChannel: AppleTvThemeMusicChannel?
+    private var arcadeSoundChannel: AppleArcadeSoundChannel?
     private var sfSymbolChannel: AppleTvSfSymbolChannel?
     private var gameChannel: AppleTvGameChannel?
 
@@ -90,16 +92,14 @@ class AppDelegate: FlutterAppDelegate {
             messenger: flutterViewController.binaryMessenger)
         themeMusicChannel = AppleTvThemeMusicChannel(
             messenger: flutterViewController.binaryMessenger)
+        arcadeSoundChannel = AppleArcadeSoundChannel(
+            messenger: flutterViewController.binaryMessenger)
         sfSymbolChannel = AppleTvSfSymbolChannel(
             messenger: flutterViewController.binaryMessenger)
         gameChannel = AppleTvGameChannel(
             messenger: flutterViewController.binaryMessenger,
             textures: flutterViewController,
             rootViewController: flutterViewController)
-
-        if let launchUrl = launchOptions?[.url] as? URL {
-            topShelfChannel?.deliverDeepLink(launchUrl, isLaunch: true)
-        }
 
         return super.application(application, didFinishLaunchingWithOptions: launchOptions)
     }
@@ -111,6 +111,50 @@ class AppDelegate: FlutterAppDelegate {
     ) -> Bool {
         topShelfChannel?.deliverDeepLink(url, isLaunch: false)
         return true
+    }
+
+    /// A remote's Guide button, which only the Live TV player acts on.
+    override func application(
+        _ application: UIApplication,
+        continue userActivity: NSUserActivity,
+        restorationHandler: @escaping ([any UIUserActivityRestoring]?) -> Void
+    ) -> Bool {
+        guard userActivity.activityType == TVUserActivityTypeBrowsingChannelGuide else {
+            return super.application(
+                application, continue: userActivity, restorationHandler: restorationHandler)
+        }
+        nativeApplePlayerChannel?.handleGuideButton()
+        return true
+    }
+}
+
+/// tvOS 27 won't launch an app built with its SDK unless it adopts the scene
+/// life cycle. FlutterSceneDelegate moves the app delegate's root view
+/// controller into a window on the scene. URLs and user activities now arrive
+/// here instead of at the app delegate, so they're passed on to its handlers.
+class SceneDelegate: FlutterSceneDelegate {
+    private var appDelegate: AppDelegate? { UIApplication.shared.delegate as? AppDelegate }
+
+    override func scene(
+        _ scene: UIScene,
+        willConnectTo session: UISceneSession,
+        options connectionOptions: UIScene.ConnectionOptions
+    ) {
+        super.scene(scene, willConnectTo: session, options: connectionOptions)
+        if let url = connectionOptions.urlContexts.first?.url {
+            appDelegate?.topShelfChannel?.deliverDeepLink(url, isLaunch: true)
+        }
+    }
+
+    override func scene(_ scene: UIScene, openURLContexts URLContexts: Set<UIOpenURLContext>) {
+        if let url = URLContexts.first?.url {
+            _ = appDelegate?.application(UIApplication.shared, open: url)
+        }
+    }
+
+    override func scene(_ scene: UIScene, continue userActivity: NSUserActivity) {
+        _ = appDelegate?.application(
+            UIApplication.shared, continue: userActivity, restorationHandler: { _ in })
     }
 }
 

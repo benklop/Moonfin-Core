@@ -4,6 +4,8 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:get_it/get_it.dart';
 import 'package:jellyfin_preference/jellyfin_preference.dart';
 import 'package:mocktail/mocktail.dart';
+import 'package:moonfin/auth/models/user.dart';
+import 'package:moonfin/auth/repositories/user_repository.dart';
 import 'package:moonfin/data/models/live_tv_recording_state.dart';
 import 'package:moonfin/data/viewmodels/live_tv_guide_view_model.dart';
 import 'package:moonfin/l10n/app_localizations.dart';
@@ -15,13 +17,26 @@ import 'package:shared_preferences/shared_preferences.dart';
 
 class _MockLiveTvApi extends Mock implements LiveTvApi {}
 
+PrivateUser _viewer({required bool canManageLiveTv}) => PrivateUser(
+  id: 'u1',
+  name: 'Viewer',
+  serverId: 's1',
+  accessToken: 't',
+  lastUsed: DateTime(2026),
+  canManageLiveTv: canManageLiveTv,
+);
+
 void main() {
+  late UserRepository users;
+
   setUp(() async {
     await GetIt.instance.reset();
     SharedPreferences.setMockInitialValues(const {});
     final store = PreferenceStore();
     await store.init();
     GetIt.instance.registerSingleton<UserPreferences>(UserPreferences(store));
+    users = UserRepository()..setCurrentUser(_viewer(canManageLiveTv: true));
+    GetIt.instance.registerSingleton<UserRepository>(users);
   });
 
   tearDown(() => GetIt.instance.reset());
@@ -463,6 +478,17 @@ void main() {
       expect(opener.hasFocus, isTrue);
       expect(find.text('Open'), findsOneWidget);
     });
+
+    testWidgets('the Record button closes the dialog it opened', (
+      tester,
+    ) async {
+      await open(tester);
+      await tester.sendKeyEvent(LogicalKeyboardKey.mediaRecord);
+      await tester.pumpAndSettle();
+      expect(completed, isTrue);
+      expect(result, isNull);
+      expect(opener.hasFocus, isTrue);
+    });
   });
 
   group('recording flow shared by both Live TV players', () {
@@ -544,6 +570,13 @@ void main() {
         isFalse,
       );
       expect(canRecordAiring(null), isFalse);
+    });
+
+    test('nothing can be recorded without permission to manage recordings', () {
+      users.setCurrentUser(_viewer(canManageLiveTv: false));
+      expect(canRecordAiring(airingNow()), isFalse);
+      users.setCurrentUser(_viewer(canManageLiveTv: true));
+      expect(canRecordAiring(airingNow()), isTrue);
     });
 
     testWidgets('cancelling this recording reports it and tells the others', (

@@ -14,6 +14,7 @@ import '../../../preference/user_preferences.dart';
 import '../../widgets/adaptive/adaptive_list_section.dart';
 import '../../widgets/settings/clean_settings_typography.dart';
 import '../../widgets/focus/request_initial_focus.dart';
+import '../../widgets/local_search_field.dart';
 import '../../widgets/settings/preference_tiles.dart';
 import '../detail/playlist_sort_filter_bar.dart';
 import '../../../util/signed_in_server_features.dart';
@@ -29,12 +30,46 @@ class HomeRowTogglesScreen extends StatefulWidget {
 class _HomeRowTogglesScreenState extends State<HomeRowTogglesScreen> {
   final _prefs = GetIt.instance<UserPreferences>();
   late final PluginSyncService _syncService;
+  Future<void> _hideWatchedConfigSync = Future<void>.value();
 
   @override
   void initState() {
     super.initState();
     _syncService = GetIt.instance<PluginSyncService>();
     _syncService.addListener(_onSyncChanged);
+    _syncHideWatchedFromServerIfUnset();
+  }
+
+  void _syncHideWatchedFromServerIfUnset() {
+    final hasScope = _prefs.activeProfileScopeSuffix() != null;
+    if (_prefs.containsPreference(
+      UserPreferences.hideWatchedInRecentRows,
+      scopedOnly: hasScope,
+    )) {
+      return;
+    }
+    if (!GetIt.instance.isRegistered<MediaServerClient>()) return;
+    final client = GetIt.instance<MediaServerClient>();
+    final initialScope = _prefs.activeProfileScopeSuffix();
+    _hideWatchedConfigSync = _hideWatchedConfigSync.then((_) async {
+      try {
+        final config = await client.usersApi.getUserConfiguration();
+        if (_prefs.activeProfileScopeSuffix() != initialScope) {
+          return;
+        }
+        if (!_prefs.containsPreference(
+              UserPreferences.hideWatchedInRecentRows,
+              scopedOnly: initialScope != null,
+            ) &&
+            config.hidePlayedInLatest) {
+          _prefs.seedHideWatchedFromServer(
+            config,
+            expectedProfileScope: initialScope,
+          );
+          if (mounted) setState(() {});
+        }
+      } catch (_) {}
+    });
   }
 
   @override
@@ -60,20 +95,46 @@ class _HomeRowTogglesScreenState extends State<HomeRowTogglesScreen> {
     GetIt.instance<HomeViewModel>().load(preserveExisting: false);
   }
 
+  void _onHideWatchedInRecentRowsChanged() {
+    _pushPersonalizationSync();
+    _reloadHomeRows();
+    if (!GetIt.instance.isRegistered<MediaServerClient>()) return;
+    final client = GetIt.instance<MediaServerClient>();
+    final initialScope = _prefs.activeProfileScopeSuffix();
+    _hideWatchedConfigSync = _hideWatchedConfigSync.then((_) async {
+      try {
+        final config = await client.usersApi.getUserConfiguration();
+        if (_prefs.activeProfileScopeSuffix() != initialScope) {
+          return;
+        }
+        final hideWatched = _prefs.get(UserPreferences.hideWatchedInRecentRows);
+        if (config.hidePlayedInLatest != hideWatched) {
+          await client.usersApi.updateUserConfiguration(
+            config.copyWith(hidePlayedInLatest: hideWatched),
+          );
+          _reloadHomeRows();
+        }
+      } catch (_) {}
+    });
+  }
+
   void _onFavoritesRowsToggleChanged() {
     _pushPersonalizationSync();
+    _reloadHomeRows();
     if (!mounted) return;
     setState(() {});
   }
 
   void _onCollectionsRowsToggleChanged() {
     _pushPersonalizationSync();
+    _reloadHomeRows();
     if (!mounted) return;
     setState(() {});
   }
 
   void _onGenresRowsToggleChanged() {
     _pushPersonalizationSync();
+    _reloadHomeRows();
     if (!mounted) return;
     setState(() {});
   }
@@ -160,12 +221,14 @@ class _HomeRowTogglesScreenState extends State<HomeRowTogglesScreen> {
 
   void _onPlaylistsRowsToggleChanged() {
     _pushPersonalizationSync();
+    _reloadHomeRows();
     if (!mounted) return;
     setState(() {});
   }
 
   void _onAudioRowsToggleChanged() {
     _pushPersonalizationSync();
+    _reloadHomeRows();
     if (!mounted) return;
     setState(() {});
   }
@@ -307,6 +370,10 @@ class _HomeRowTogglesScreenState extends State<HomeRowTogglesScreen> {
     final sinceYouWatchedSource = _prefs.get(UserPreferences.sinceYouWatchedSource);
     final showRewatchRow = _prefs.get(UserPreferences.displayRewatchRow);
     final showStudiosRows = _prefs.get(UserPreferences.displayStudiosRows);
+    final studiosPicked = _prefs
+        .get(UserPreferences.studiosRowSelectedIds)
+        .split(',')
+        .any((id) => id.trim().isNotEmpty);
 
     return RequestInitialFocus(
       child: withCleanSettingsTypography(
@@ -357,15 +424,25 @@ class _HomeRowTogglesScreenState extends State<HomeRowTogglesScreen> {
                 ],
               ),
 
-              _SectionHeader(l10n.recentlyAdded),
+              _SectionHeader(l10n.recentlyAddedAndReleased),
               adaptiveListSection(
                 children: [
+                  SwitchPreferenceTile(
+                    preference: UserPreferences.hideWatchedInRecentRows,
+                    title: l10n.hideWatchedInRecentRows,
+                    subtitle: l10n.hideWatchedInRecentRowsDescription,
+                    icon: Icons.visibility_off_outlined,
+                    onChanged: _onHideWatchedInRecentRowsChanged,
+                  ),
                   SwitchPreferenceTile(
                     preference: UserPreferences.mergeRecentRowsByType,
                     title: l10n.mergeRecentRowsByType,
                     subtitle: l10n.mergeRecentRowsByTypeDescription,
                     icon: Icons.library_books,
-                    onChanged: _pushPersonalizationSync,
+                    onChanged: () {
+                      _pushPersonalizationSync();
+                      _reloadHomeRows();
+                    },
                   ),
                   EnumPreferenceTile<RecentlyReleasedSeriesType>(
                     preference: UserPreferences.recentlyReleasedSeriesType,
@@ -377,7 +454,10 @@ class _HomeRowTogglesScreenState extends State<HomeRowTogglesScreen> {
                       RecentlyReleasedSeriesType.season => l10n.season,
                       RecentlyReleasedSeriesType.episode => l10n.episode,
                     },
-                    onChanged: _pushPersonalizationSync,
+                    onChanged: () {
+                      _pushPersonalizationSync();
+                      _reloadHomeRows();
+                    },
                   ),
                 ],
               ),
@@ -583,7 +663,7 @@ class _HomeRowTogglesScreenState extends State<HomeRowTogglesScreen> {
                 ),
               ],
 
-              _SectionHeader('REWATCH'),
+              _SectionHeader(l10n.settingsRewatchSection),
               adaptiveListSection(
                 children: [
                   SwitchPreferenceTile(
@@ -628,48 +708,60 @@ class _HomeRowTogglesScreenState extends State<HomeRowTogglesScreen> {
                 ],
               ),
 
-              _SectionHeader('SINCE YOU WATCHED'),
+              _SectionHeader(l10n.sinceYouWatched),
               adaptiveListSection(
                 children: [
                   SwitchPreferenceTile(
                     preference: UserPreferences.displaySinceYouWatchedRows,
-                    title: 'Display Since You Watched Rows',
-                    subtitle: 'Show and customize Since You Watched rows in Home Sections.',
+                    title: l10n.displaySinceYouWatchedRows,
+                    subtitle: l10n.displaySinceYouWatchedRowsSubtitle,
                     icon: Icons.recommend,
                     onChanged: _onSinceYouWatchedRowsToggleChanged,
                   ),
                   if (showSinceYouWatchedRows) ...[
                     EnumPreferenceTile<SinceYouWatchedSource>(
                       preference: UserPreferences.sinceYouWatchedSource,
-                      title: 'Recommendation Source',
-                      description: "Choose recommendation source (Moonfin Recommends custom local algorithm, Jellyfin Recommends server engine, or TMDb's similarity metrics. Note: Online recommendations require Seerr integration).",
+                      title: l10n.sinceYouWatchedSource,
+                      description: l10n.sinceYouWatchedSourceDescription,
                       icon: Icons.source,
                       values: SinceYouWatchedSource.values,
-                      labelOf: (v) => v.displayName,
+                      labelOf: (v) => switch (v) {
+                        SinceYouWatchedSource.local => l10n.sinceYouWatchedSourceLocal,
+                        SinceYouWatchedSource.server => l10n.sinceYouWatchedSourceServer,
+                        SinceYouWatchedSource.online => l10n.sinceYouWatchedSourceOnline,
+                      },
                       onChanged: _onSinceYouWatchedConfigChanged,
                     ),
                     EnumPreferenceTile<SinceYouWatchedSourceType>(
                       preference: UserPreferences.sinceYouWatchedSourceType,
-                      title: 'Source Type',
-                      description: 'Choose type of items to recommend',
+                      title: l10n.sinceYouWatchedSourceType,
+                      description: l10n.sinceYouWatchedSourceTypeDescription,
                       icon: Icons.merge_type,
                       values: SinceYouWatchedSourceType.values,
-                      labelOf: (v) => v.displayName,
+                      labelOf: (v) => switch (v) {
+                        SinceYouWatchedSourceType.movies => l10n.movies,
+                        SinceYouWatchedSourceType.shows => l10n.tvShows,
+                        SinceYouWatchedSourceType.both => l10n.settingsBoth,
+                      },
                       onChanged: _onSinceYouWatchedConfigChanged,
                     ),
                     EnumPreferenceTile<SinceYouWatchedSourceItem>(
                       preference: UserPreferences.sinceYouWatchedSourceItem,
-                      title: 'Source Item',
-                      description: 'Choose which source item to base recommendations on',
+                      title: l10n.sinceYouWatchedSourceItem,
+                      description: l10n.sinceYouWatchedSourceItemDescription,
                       icon: Icons.play_circle_filled,
                       values: SinceYouWatchedSourceItem.values,
-                      labelOf: (v) => v.displayName,
+                      labelOf: (v) => switch (v) {
+                        SinceYouWatchedSourceItem.recentlyWatched => l10n.sinceYouWatchedRecentlyWatched,
+                        SinceYouWatchedSourceItem.favorites => l10n.favorites,
+                        SinceYouWatchedSourceItem.random => l10n.mediaBarSourceRandom,
+                      },
                       onChanged: _onSinceYouWatchedConfigChanged,
                     ),
                     EnumPreferenceTile<SinceYouWatchedNumRows>(
                       preference: UserPreferences.sinceYouWatchedNumRows,
-                      title: 'Number of Rows to Add',
-                      description: 'Choose how many Since You Watched rows to display (1-5)',
+                      title: l10n.sinceYouWatchedNumRows,
+                      description: l10n.sinceYouWatchedNumRowsDescription,
                       icon: Icons.format_list_numbered,
                       values: SinceYouWatchedNumRows.values,
                       labelOf: (v) => v.displayName,
@@ -678,15 +770,15 @@ class _HomeRowTogglesScreenState extends State<HomeRowTogglesScreen> {
                     if (sinceYouWatchedSource != SinceYouWatchedSource.online)
                       SwitchPreferenceTile(
                         preference: UserPreferences.sinceYouWatchedIncludeWatched,
-                        title: 'Include Previously Watched',
-                        subtitle: 'Include watched items in recommendations',
+                        title: l10n.sinceYouWatchedIncludeWatched,
+                        subtitle: l10n.sinceYouWatchedIncludeWatchedSubtitle,
                         icon: Icons.history,
                         onChanged: _onSinceYouWatchedConfigChanged,
                       ),
                   ],
                 ],
               ),
-              _SectionHeader('STUDIOS'),
+              _SectionHeader(l10n.studios),
               adaptiveListSection(
                 children: [
                   SwitchPreferenceTile(
@@ -720,7 +812,13 @@ class _HomeRowTogglesScreenState extends State<HomeRowTogglesScreen> {
                       title: l10n.studiosRowSorting,
                       description: l10n.studiosRowSortingDescription,
                       icon: Icons.sort_by_alpha,
-                      values: LibrarySortBy.itemsApiValues,
+                      // A studio carries no runtime, ratings or play data, and
+                      // with none picked only name and random order apply.
+                      values: [
+                        LibrarySortBy.name,
+                        if (studiosPicked) LibrarySortBy.dateAdded,
+                        LibrarySortBy.random,
+                      ],
                       labelOf: (v) => librarySortLabel(v, l10n),
                       onChanged: _onStudiosSortChanged,
                     ),
@@ -885,6 +983,9 @@ class _StudioSelectionDialogState extends State<StudioSelectionDialog> {
   bool _showSelected = true;
   bool _showUnselected = true;
 
+  final _searchController = TextEditingController();
+  final _searchFocus = FocusNode();
+
   @override
   void initState() {
     super.initState();
@@ -895,6 +996,13 @@ class _StudioSelectionDialogState extends State<StudioSelectionDialog> {
           .where((s) => s.isNotEmpty),
     );
     _fetchStudios();
+  }
+
+  @override
+  void dispose() {
+    _searchController.dispose();
+    _searchFocus.dispose();
+    super.dispose();
   }
 
   Future<void> _fetchStudios() async {
@@ -980,7 +1088,9 @@ class _StudioSelectionDialogState extends State<StudioSelectionDialog> {
   }
 
   List<Map<String, dynamic>> get _filteredStudios {
+    final query = _searchController.text.trim().toLowerCase();
     return _allStudios.where((s) {
+      if (!(s['name'] as String).toLowerCase().contains(query)) return false;
       final id = s['id'] as String;
       final isSelected = _selectedIds.contains(id);
       final hasMovie = s['hasMovie'] as bool;
@@ -1046,6 +1156,13 @@ class _StudioSelectionDialogState extends State<StudioSelectionDialog> {
                               child: Column(
                                 crossAxisAlignment: CrossAxisAlignment.start,
                                 children: [
+                                  LocalSearchField(
+                                    controller: _searchController,
+                                    focusNode: _searchFocus,
+                                    hint: l10n.searchEllipsis,
+                                    onChanged: (_) => setState(() {}),
+                                  ),
+                                  const SizedBox(height: 8),
                                   Padding(
                                     padding: const EdgeInsets.only(bottom: 8),
                                     child: Text(

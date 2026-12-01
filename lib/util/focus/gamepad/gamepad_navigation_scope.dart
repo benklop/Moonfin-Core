@@ -1,13 +1,18 @@
 import 'dart:async';
 
+import 'package:flutter/foundation.dart';
+import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
-import 'package:flutter/widgets.dart';
 import 'package:gamepads/gamepads.dart';
 import 'package:get_it/get_it.dart';
 
+import '../../../l10n/app_localizations.dart';
+import '../../../preference/preference_constants.dart';
 import '../../../preference/user_preferences.dart';
 import '../../platform_detection.dart';
 import 'android_gamepad_channel.dart';
+import 'game_session_gate.dart';
+import 'games_library_presence.dart';
 import 'gamepad_axis_gate.dart';
 import 'gamepad_key_synthesizer.dart';
 import 'gamepad_suppressor.dart';
@@ -19,10 +24,11 @@ import 'gamepad_suppressor.dart';
 /// goes through the native channel instead, since pad buttons already arrive
 /// there as real key events and only the left stick needs bridging.
 ///
-/// Everything here answers to [UserPreferences.gamepadNavigationEnabled], which
-/// is off by default everywhere but Apple TV. The stream is only listened to
-/// while it's on, and the platforms that gate the pad natively are told
-/// whenever it changes.
+/// Everything here answers to [UserPreferences.gamepadNavigationMode]. Off
+/// means off, on means on, and auto turns on while the signed-in user has a
+/// games library. The stream is only listened to while the mode resolves to
+/// on, and the platforms that gate the pad natively are told whenever the
+/// effective value changes.
 ///
 /// This reads the normalized event stream directly rather than using the
 /// companion flutter_gamepads widget layer, which resolves its intents against
@@ -30,12 +36,22 @@ import 'gamepad_suppressor.dart';
 /// one-shot activations so a held direction never repeats. Axis edge detection
 /// and repeat timing are all it would have contributed, and both are here.
 class GamepadNavigationScope extends StatefulWidget {
-  const GamepadNavigationScope({super.key, required this.child, this.events});
+  const GamepadNavigationScope({
+    super.key,
+    required this.child,
+    this.events,
+    this.hasGamesLibrary,
+  });
 
   final Widget child;
 
   /// Stands in for the plugin stream in tests.
   final Stream<NormalizedGamepadEvent>? events;
+
+  /// Stands in for the games-library query in tests. When null the scope
+  /// builds a [GamesLibraryPresence] from the repositories, but only while
+  /// the mode is auto, so off and on never pay for the query.
+  final ValueListenable<bool>? hasGamesLibrary;
 
   // Only Android and Apple TV hand pad input to Flutter natively, so a desktop
   // set to the TV layout still needs it read here. isIOS leaves out Apple TV.
@@ -52,7 +68,8 @@ class GamepadNavigationScope extends StatefulWidget {
   State<GamepadNavigationScope> createState() => _GamepadNavigationScopeState();
 }
 
-class _GamepadNavigationScopeState extends State<GamepadNavigationScope> {
+class _GamepadNavigationScopeState extends State<GamepadNavigationScope>
+    with WidgetsBindingObserver {
   /// Below this the stick counts as centred.
   static const double _deadzone = 0.5;
 
@@ -69,12 +86,24 @@ class _GamepadNavigationScopeState extends State<GamepadNavigationScope> {
   );
 
   late final UserPreferences _prefs;
+  GamepadNavigationMode _mode = GamepadNavigationMode.auto;
   bool _enabled = false;
+  bool _applied = false;
+  GamesLibraryPresence? _presence;
+  // The session safety net: a player who started a game keeps pad navigation
+  // no matter what the mode says, so the pad can always get them back out.
+  bool _sessionActive = false;
+  bool _appForeground = true;
 
   StreamSubscription<NormalizedGamepadEvent>? _subscription;
 
   /// Last quantised direction per axis, one of -1, 0 or 1.
   final Map<GamepadAxis, int> _axisDirection = <GamepadAxis, int>{};
+
+  /// The auto source: the test stand-in, or the live [GamesLibraryPresence],
+  /// which is only built while the mode is auto so off and on never pay for
+  /// the library query.
+  ValueListenable<bool>? get _autoSource => widget.hasGamesLibrary ?? _presence;
 
   @override
   void initState() {
@@ -82,32 +111,141 @@ class _GamepadNavigationScopeState extends State<GamepadNavigationScope> {
     // Installed here rather than when a game opens, so stick navigation works
     // from launch.
     AndroidGamepadChannel.ensureInstalled();
+    AndroidGamepadChannel.setBlockedPadButtonHandler(_onBlockedPadButton);
     _prefs = GetIt.instance<UserPreferences>();
     _prefs.addListener(_onPreferencesChanged);
-    _apply(_prefs.get(UserPreferences.gamepadNavigationEnabled));
+    widget.hasGamesLibrary?.addListener(_onAutoSourceChanged);
+    GameSessionGate.active.addListener(_onSessionGateChanged);
+    _sessionActive = GameSessionGate.active.value;
+    WidgetsBinding.instance.addObserver(this);
+    _syncMode();
   }
 
   @override
   void dispose() {
+    AndroidGamepadChannel.setBlockedPadButtonHandler(null);
     _prefs.removeListener(_onPreferencesChanged);
+    widget.hasGamesLibrary?.removeListener(_onAutoSourceChanged);
+    GameSessionGate.active.removeListener(_onSessionGateChanged);
+    WidgetsBinding.instance.removeObserver(this);
     _stopListening();
+    _stopPassiveListening();
+    _presence?.dispose();
     super.dispose();
   }
 
-  void _onPreferencesChanged() {
-    final enabled = _prefs.get(UserPreferences.gamepadNavigationEnabled);
-    if (enabled != _enabled) _apply(enabled);
+  void _onSessionGateChanged() {
+    _sessionActive = GameSessionGate.active.value;
+    _applyEffective();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    // The safety net rests while backgrounded: nothing is on screen for the
+    // pad to steer, and it must not switch navigation on for a user who opted
+    // out the moment the app is reopened.
+    final foreground = state == AppLifecycleState.resumed;
+    if (foreground != _appForeground) {
+      _appForeground = foreground;
+      _applyEffective();
+    }
+  }
+
+  bool _padPromptShown = false;
+
+  /// A pad button landed with navigation off: the user clearly owns a
+  /// controller, so offer to switch it on. At most once per app run.
+  void _onBlockedPadButton() {
+    if (_enabled || _padPromptShown || !mounted) return;
+    // Null where a bare app mounted the scope without localizations; the
+    // prompt is an amenity, not something to crash over.
+    final l10n = Localizations.of<AppLocalizations>(context, AppLocalizations);
+    if (l10n == null) return;
+    _padPromptShown = true;
+    ScaffoldMessenger.of(context)
+      ..hideCurrentSnackBar()
+      ..showSnackBar(
+        SnackBar(
+          content: Text(l10n.gamepadDetected),
+          action: SnackBarAction(
+            label: l10n.enable,
+            onPressed: () => unawaited(
+              _prefs.set(
+                UserPreferences.gamepadNavigationMode,
+                GamepadNavigationMode.on,
+              ),
+            ),
+          ),
+        ),
+      );
+  }
+
+  void _onPreferencesChanged() => _syncMode();
+
+  void _onAutoSourceChanged() => _applyEffective();
+
+  void _syncMode() {
+    final mode = _prefs.get(UserPreferences.gamepadNavigationMode);
+    if (mode != _mode) {
+      _mode = mode;
+      if (mode == GamepadNavigationMode.auto &&
+          widget.hasGamesLibrary == null &&
+          _presence == null) {
+        _presence = GamesLibraryPresence()..addListener(_onAutoSourceChanged);
+      } else if (mode != GamepadNavigationMode.auto && _presence != null) {
+        _presence?.dispose();
+        _presence = null;
+      }
+    }
+    _applyEffective();
+  }
+
+  void _applyEffective() {
+    final resolved = switch (_mode) {
+      GamepadNavigationMode.off => false,
+      GamepadNavigationMode.on => true,
+      GamepadNavigationMode.auto => _autoSource?.value ?? false,
+    };
+    // The session safety net outranks an off setting: a running game must
+    // never strand its player on a screen their pad can't steer.
+    final enabled = resolved || (_sessionActive && _appForeground);
+    // The first call goes out even when it matches, so the native side learns
+    // the stored value on mount.
+    if (!_applied || enabled != _enabled) _apply(enabled);
   }
 
   void _apply(bool enabled) {
     _enabled = enabled;
+    _applied = true;
     unawaited(_tellNative(enabled));
     if (!GamepadNavigationScope.isSupported) return;
     if (enabled) {
+      _stopPassiveListening();
       _startListening();
     } else {
       _stopListening();
+      _startPassiveListening();
     }
+  }
+
+  /// The platform reads the pad here but navigation is off, so nothing is
+  /// synthesized -- yet a button event still proves someone owns a
+  /// controller, and that is the moment to offer the setting.
+  StreamSubscription<NormalizedGamepadEvent>? _passiveSubscription;
+
+  void _startPassiveListening() {
+    if (_passiveSubscription != null) return;
+    _passiveSubscription = (widget.events ?? Gamepads.normalizedEvents).listen(
+      (event) {
+        if (event.button != null) _onBlockedPadButton();
+      },
+      onError: (Object _) {},
+    );
+  }
+
+  void _stopPassiveListening() {
+    _passiveSubscription?.cancel();
+    _passiveSubscription = null;
   }
 
   /// A channel failure shouldn't take the app down. The user is left with

@@ -184,6 +184,77 @@ void main() {
     expect(severance.mediaInfo!.requests!.single.requestedBy!.id, 7);
   });
 
+  test('search keeps what Silo\'s web app offers to request', () async {
+    final silo = _Silo({
+      ..._base(),
+      'GET /api/v2/requests/search': (
+        200,
+        {
+          'page': 1,
+          'total_pages': 1,
+          'total_results': 3,
+          'results': [
+            _heat,
+            {
+              'media_type': 'series',
+              'tmdb_id': 456,
+              'title': 'The Simpsons',
+              'availability': 'partial',
+              'library_content_id': 'series-tvdb-71663',
+              'request': {'requestable': true, 'following': false},
+            },
+            {..._heat, 'tmdb_id': 950, 'availability': null},
+            {
+              'media_type': 'series',
+              'tmdb_id': 457,
+              'title': 'Futurama',
+              'availability': 'partial',
+              'library_content_id': 'series-tvdb-73871',
+              'request': {'state': 'available', 'request_id': '12'},
+            },
+            {
+              'media_type': 'movie',
+              'tmdb_id': 458,
+              'title': 'Gone Film',
+              'availability': 'missing',
+              'library_content_id': 'movie-tmdb-458',
+              'request': {'state': 'available', 'request_id': '13'},
+            },
+          ],
+        },
+      ),
+    });
+    final client = _client(silo);
+    await client.getMoonfinStatus();
+    final page = SeerrDiscoverPage.fromJson(await client.search('the'));
+
+    expect(
+      page.results.map((r) => r.id),
+      [456, 457, 458],
+      reason: 'a partly available series stays for its missing seasons',
+    );
+    expect(
+      page.results.map((r) => r.mediaInfo!.status),
+      [4, 4, 1],
+      reason: 'partial after an earlier request was fulfilled, and a title '
+          'whose files are gone can be requested again',
+    );
+  });
+
+  test('the search screen sends Silo two letters or more, as its web app', () async {
+    final silo = _Silo({
+      ..._base(),
+      'GET /api/v2/requests/search': (200, {'page': 1, 'results': <Object>[]}),
+    });
+    final client = _client(silo);
+    await client.getMoonfinStatus();
+
+    expect(client.minSearchQueryLength, 2);
+    // A detail lookup by a one-letter title still asks Silo.
+    await client.search('M');
+    expect(silo.calls.where((c) => c.contains('/requests/search')), hasLength(1));
+  });
+
   test('an admin row on Silo is a slider that reads that row', () async {
     final silo = _Silo({
       ..._base(),
@@ -265,6 +336,7 @@ void main() {
         {
           ..._severance,
           'genres': ['Drama'],
+          'content_rating': 'TV-MA',
           'networks': ['Apple TV+'],
           'cast': [
             {'name': 'Adam Scott', 'character': 'Mark', 'order': 0},
@@ -286,9 +358,35 @@ void main() {
     expect(tv.seasons.map((s) => s.seasonNumber), [1, 2]);
     expect(tv.mediaInfo!.seasons!.map((s) => s.status), [5, 3]);
     expect(tv.genres.single.name, 'Drama');
+    expect(tv.contentRating, 'TV-MA');
     expect(tv.credits!.cast.single.name, 'Adam Scott');
     final similar = SeerrDiscoverPage.fromJson(await client.getSimilarTv(95396));
     expect(similar.results.single.id, 949);
+  });
+
+  test('a watchlist title keeps its age rating and release year', () async {
+    final silo = _Silo({
+      ..._base(),
+      'GET /api/v2/watchlist/titles': (
+        200,
+        {
+          'items': [
+            {
+              ..._severance,
+              'content_rating': 'TV-MA',
+              'release_date': '2022-02-18',
+            },
+          ],
+        },
+      ),
+    });
+    final page = SeerrDiscoverPage.fromJson(
+      await _client(silo).getWatchlist(),
+    );
+
+    final item = page.results.single;
+    expect(item.contentRating, 'TV-MA');
+    expect(item.firstAirDate, '2022-02-18');
   });
 
   test('a request carries the title Silo needs, and keeps Silo ids exact',
@@ -397,6 +495,74 @@ void main() {
       await client.getRequests(filter: 'pending', limit: 3),
     );
     expect(pending.results.map((r) => r.media!.tmdbId), [2, 4]);
+  });
+
+  test('a failed request that delivered nothing can be removed, where Silo '
+      'offers it', () async {
+    Map<String, Object> req(String id, String outcome, List<String> targets) => {
+      'id': id,
+      'media_type': 'movie',
+      'tmdb_id': id.length,
+      'title': id,
+      'status': 'queued',
+      'outcome': outcome,
+      'state': outcome == 'failed' ? 'failed' : 'processing',
+      'seasons': [],
+      'requested_by_user_id': '7',
+      'targets': [
+        for (final t in targets) {'id': '1', 'quality': '1080p', 'status': t},
+      ],
+      'created_at': '2026-01-02T03:04:05.000Z',
+      'updated_at': '2026-01-02T03:04:05.000Z',
+    };
+    final mine = (
+      200,
+      {
+        'items': [
+          req('7390012345678901234', 'failed', ['failed']),
+          req('r-partial', 'failed', ['completed', 'failed']),
+          req('r-active', 'active', ['queued']),
+        ],
+      },
+    );
+    final supported = (
+      200,
+      {
+        'state': 'enabled',
+        'allowed': true,
+        'requests_enabled': true,
+        'remove_failed_supported': true,
+      },
+    );
+    final silo = _Silo({
+      ..._base(),
+      'GET /api/v2/requests/status': supported,
+      'GET /api/v2/requests/mine': mine,
+      'DELETE /api/v2/requests/7390012345678901234': (204, null),
+      'DELETE /api/v2/requests/r-partial': _problem(409, 'conflict'),
+    });
+    final client = _client(silo);
+    await client.getMoonfinStatus();
+
+    final list = SeerrRequestListResponse.fromJson(await client.getRequests());
+    expect(list.results.map((r) => r.canRemove), [true, false, false]);
+
+    await client.removeFailedRequest(list.results.first.id);
+    expect(silo.calls.last, 'DELETE /api/v2/requests/7390012345678901234');
+    await expectLater(
+      client.removeFailedRequest(list.results[1].id),
+      throwsA(isA<SeerrRequestException>()),
+    );
+
+    // Already gone (removed on another device) is what was asked for.
+    await client.removeFailedRequest(list.results.last.id);
+    expect(silo.calls.last, 'DELETE /api/v2/requests/r-active');
+
+    // An older Silo doesn't say it has the route, so nothing offers it.
+    final old = _client(_Silo({..._base(), 'GET /api/v2/requests/mine': mine}));
+    await old.getMoonfinStatus();
+    final oldList = SeerrRequestListResponse.fromJson(await old.getRequests());
+    expect(oldList.results.any((r) => r.canRemove), isFalse);
   });
 
   test('an admin sees who made each request', () async {
@@ -553,5 +719,183 @@ void main() {
       '2026-12-02..2027-01-01',
       '2027-01-02..2027-01-29',
     ], reason: 'Silo answers at most 31 days at a time');
+  });
+
+  group('a request title\'s cast', () {
+    Map<String, (int, Object?)> routes({List<Object> people = const []}) => {
+      ..._base(),
+      'GET /api/v2/requests/detail/series/95396': (
+        200,
+        {
+          ..._severance,
+          'cast': [
+            {'name': 'Adam Scott', 'character': 'Mark', 'profile_path': '/adam.jpg'},
+            {'name': 'Britt Lower', 'character': 'Helly', 'profile_path': '/britt.jpg'},
+          ],
+          'recommendations': [],
+        },
+      ),
+      'GET /api/v2/catalog/search/capabilities': (
+        200,
+        {'state': 'available', 'allowed': true, 'people_media_scope': false},
+      ),
+      'GET /api/v2/catalog/people': (200, {'items': people}),
+      'GET /api/v2/catalog/people/42': (
+        200,
+        {
+          'id': '42',
+          'name': 'Adam Scott',
+          'bio': 'An American actor.',
+          'birth_date': '1973-04-03',
+          'birthplace': 'Santa Cruz, California, USA',
+          'tmdb_id': '55536',
+        },
+      ),
+      'GET /api/v2/user/libraries': (
+        200,
+        {
+          'items': [
+            {'id': '1', 'name': 'Movies', 'type': 'movies', 'sort_order': 1},
+          ],
+        },
+      ),
+      'GET /api/v2/settings/values/effective': (
+        200,
+        {'revision': 1, 'items': []},
+      ),
+      'GET /api/v2/catalog': (
+        200,
+        {
+          'items': [
+            {
+              'content_id': 'series-tvdb-371980',
+              'type': 'series',
+              'title': 'Severance',
+              'tmdb_id': '95396',
+              'poster_url': '/api/v2/artwork/posters/severance.jpg',
+            },
+            {
+              'content_id': 'movie-heat',
+              'type': 'movie',
+              'title': 'Heat',
+              'tmdb_id': '949',
+            },
+            {'content_id': 'movie-x', 'type': 'movie', 'title': 'No Tmdb Id'},
+          ],
+          'page': {'has_more': false},
+        },
+      ),
+    };
+
+    Future<int> castId(SiloSeerrHttpClient client, String name) async {
+      final tv = SeerrTvDetails.fromJson(await client.getTvDetails(95396));
+      return tv.credits!.cast.singleWhere((c) => c.name == name).id;
+    }
+
+    test('someone in the library brings their biography and titles', () async {
+      final silo = _Silo(
+        routes(
+          people: [
+            {'id': '43', 'name': 'Adam Scottish'},
+            {'id': '42', 'name': 'Adam Scott'},
+          ],
+        ),
+      );
+      final client = _client(silo);
+      final id = await castId(client, 'Adam Scott');
+
+      final person = SeerrPersonDetails.fromJson(
+        await client.getPersonDetails(id),
+      );
+      expect(person.name, 'Adam Scott');
+      expect(person.profilePath, '/adam.jpg');
+      expect(person.biography, 'An American actor.');
+      expect(person.birthday, '1973-04-03');
+      expect(person.placeOfBirth, 'Santa Cruz, California, USA');
+
+      final credits = SeerrPersonCombinedCredits.fromJson(
+        await client.getPersonCombinedCredits(id),
+      );
+      // A title without a TMDB id can't open a request page, so it's left out.
+      expect(credits.cast.map((c) => (c.id, c.mediaType, c.displayTitle)), [
+        (95396, 'tv', 'Severance'),
+        (949, 'movie', 'Heat'),
+      ]);
+      // The library's own poster, and none for a title without one.
+      expect(credits.cast.first.posterPath, startsWith('https://silo.example'));
+      expect(credits.cast.last.posterPath, isNull);
+      // They're in the library, so their cards show as available.
+      expect(credits.cast.map((c) => c.mediaInfo?.status), [5, 5]);
+    });
+
+    test('a person whose id is also a library\'s brings the person', () async {
+      final silo = _Silo({
+        ...routes(
+          people: [
+            {'id': '1', 'name': 'Adam Scott'},
+          ],
+        ),
+        'GET /api/v2/catalog/people/1': (
+          200,
+          {'id': '1', 'name': 'Adam Scott', 'bio': 'An American actor.'},
+        ),
+      });
+      final client = _client(silo);
+      final id = await castId(client, 'Adam Scott');
+
+      final person = SeerrPersonDetails.fromJson(
+        await client.getPersonDetails(id),
+      );
+      expect(person.biography, 'An American actor.');
+    });
+
+    test('a failed library read still shows name and photo', () async {
+      final silo = _Silo({
+        ...routes(
+          people: [
+            {'id': '42', 'name': 'Adam Scott'},
+          ],
+        ),
+        'GET /api/v2/catalog/people/42': (500, {'status': 500}),
+        'GET /api/v2/catalog': (500, {'status': 500}),
+      });
+      final client = _client(silo);
+      final id = await castId(client, 'Adam Scott');
+
+      final person = SeerrPersonDetails.fromJson(
+        await client.getPersonDetails(id),
+      );
+      expect(person.name, 'Adam Scott');
+      expect(person.profilePath, '/adam.jpg');
+      expect(person.biography, isNull);
+      final credits = SeerrPersonCombinedCredits.fromJson(
+        await client.getPersonCombinedCredits(id),
+      );
+      expect(credits.cast, isEmpty);
+    });
+
+    test('someone the library doesn\'t have shows with name and photo', () async {
+      final client = _client(
+        _Silo(
+          routes(
+            people: [
+              {'id': '43', 'name': 'Adam Scottish'},
+            ],
+          ),
+        ),
+      );
+      final id = await castId(client, 'Britt Lower');
+
+      final person = SeerrPersonDetails.fromJson(
+        await client.getPersonDetails(id),
+      );
+      expect(person.name, 'Britt Lower');
+      expect(person.profilePath, '/britt.jpg');
+      expect(person.biography, isNull);
+      final credits = SeerrPersonCombinedCredits.fromJson(
+        await client.getPersonCombinedCredits(id),
+      );
+      expect(credits.cast, isEmpty);
+    });
   });
 }

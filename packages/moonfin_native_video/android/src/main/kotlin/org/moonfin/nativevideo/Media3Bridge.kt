@@ -73,12 +73,16 @@ object Media3Bridge {
     private var passthroughCodecs: Set<String> = emptySet()
 
     // How bitstreams reach the AudioTrack: "platform" (raw codec encodings,
-    // the Android HAL packs) or "iec" (app-side IEC 61937 packing).
+    // the Android HAL packs), "iec" (app-side IEC 61937 packing) or
+    // "iec-truehd" (app-side packing for TrueHD only).
     @Volatile
     private var passthroughOutput = "platform"
 
     @Volatile
     private var downmixToStereo = false
+
+    @Volatile
+    private var nightMode = false
 
     @Volatile
     private var activeView: Media3VideoView? = null
@@ -275,6 +279,8 @@ object Media3Bridge {
 
     fun downmixToStereoEnabled(): Boolean = downmixToStereo
 
+    fun nightModeEnabled(): Boolean = nightMode
+
     fun setSessionTunnelingDisabledEnabled(value: Boolean) {
         sessionTunnelingDisabled = value
     }
@@ -356,10 +362,13 @@ object Media3Bridge {
                     ?: emptySet()
             passthroughOutput =
                 (args?.get("passthroughOutput")?.toString()?.trim()?.lowercase())
-                    .takeIf { it == "platform" || it == "iec" }
+                    .takeIf { it == "platform" || it == "iec" || it == "iec-truehd" }
                     ?: "platform"
             (args?.get("downmixToStereo") as? Boolean)?.let {
                 downmixToStereo = it
+            }
+            (args?.get("nightMode") as? Boolean)?.let {
+                nightMode = it
             }
 
             val view = activeView
@@ -405,7 +414,12 @@ object Media3Bridge {
                     result.success(null)
                     return
                 }
-                Media3SlotPolicy.SourceRoute.TO_ACTIVE -> Unit
+                Media3SlotPolicy.SourceRoute.TO_ACTIVE -> {
+                    // appPaused releases the player but leaves the view in the
+                    // slot. The restart of a session stopped in the background
+                    // skips appResumed, so its source is what reaches it first.
+                    if (current != null && current.isReattachable()) current.ensurePlayerAlive()
+                }
             }
         }
 
@@ -453,6 +467,7 @@ object Media3Bridge {
             "disableTunnelingForSession",
             "addExternalSubtitle",
             "configureSubtitleStyle",
+            "updateRequestHeaders",
             -> {
                 queueCall(call.method, call.arguments)
                 result.success(null)

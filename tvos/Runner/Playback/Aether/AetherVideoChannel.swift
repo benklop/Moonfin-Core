@@ -103,6 +103,12 @@ final class AetherVideoChannel: NSObject, FlutterStreamHandler {
         switch call.method {
         case "setSource":
             setSource(args)
+        case "updateRequestHeaders":
+            var headers: [String: String] = [:]
+            if let raw = args["headers"] as? [String: Any] {
+                for (key, value) in raw { headers[key] = "\(value)" }
+            }
+            player.updateRequestHeaders(headers)
         case "play":
             player.resume()
         case "pause":
@@ -162,7 +168,13 @@ final class AetherVideoChannel: NSObject, FlutterStreamHandler {
                 strokeColor: (args["strokeColor"] as? NSNumber)?.intValue,
                 fontSize: (args["fontSize"] as? NSNumber)?.doubleValue,
                 fontWeight: (args["fontWeight"] as? NSNumber)?.intValue,
-                verticalOffset: (args["verticalOffset"] as? NSNumber)?.doubleValue)
+                verticalOffset: (args["verticalOffset"] as? NSNumber)?.doubleValue,
+                strokeScale: (args["strokeScale"] as? NSNumber)?.doubleValue,
+                shadowColor: (args["shadowColor"] as? NSNumber)?.intValue,
+                shadowOffset: (args["shadowOffset"] as? NSNumber)?.doubleValue,
+                shadowBlur: (args["shadowBlur"] as? NSNumber)?.doubleValue,
+                fontPath: args["fontPath"] as? String,
+                boldFontPath: args["boldFontPath"] as? String)
         case "setAllowUntrustedTls":
             EngineTLS.serverTrustEvaluator = EngineTrustPolicy.evaluator(from: args)
         case "setClientCertificates":
@@ -230,7 +242,20 @@ final class AetherVideoChannel: NSObject, FlutterStreamHandler {
                 externalSubtitles: AetherPlayerWrapper.externalSubtitleTracks(
                     from: args["externalSubtitles"]),
                 subtitleDelay: ((args["subtitleDelayMs"] as? NSNumber)?.doubleValue ?? 0) / 1000,
-                secondarySubtitle: AetherPlayerWrapper.secondarySubtitleConfiguration(from: args)))
+                secondarySubtitle: AetherPlayerWrapper.secondarySubtitleConfiguration(from: args),
+                cadenceSlowdown: (args["cadenceSlowdown"] as? Bool) ?? false,
+                cadenceTip: AetherPlayerWrapper.cadenceTip(from: args),
+                upscaleLowResolution: (args["upscaleLowResolution"] as? Bool) ?? false,
+                upscaleFullHD: (args["upscaleFullHD"] as? Bool) ?? false,
+                upscaleLineArt: (args["upscaleLineArt"] as? Bool) ?? false,
+                toneMapPeakNits: (args["toneMapPeakNits"] as? NSNumber)?.doubleValue,
+                nightMode: (args["nightMode"] as? Bool) ?? false,
+                binaural: (args["binaural"] as? Bool) ?? false,
+                loudnessTargetLUFS: (args["loudnessTargetLufs"] as? NSNumber)?.doubleValue,
+                declaredDuration: (args["declaredDurationMs"] as? NSNumber).map {
+                    $0.doubleValue / 1000
+                },
+                forwardBufferSegments: (args["forwardBufferSegments"] as? NSNumber)?.intValue))
         player.setForceSubtitlesDisabledOnStart(
             (args["forceSubtitlesDisabledOnStart"] as? Bool) ?? false)
         player.setReplayGainDb((args["normalizationGainDb"] as? NSNumber)?.doubleValue)
@@ -278,10 +303,13 @@ final class AetherVideoChannel: NSObject, FlutterStreamHandler {
             "positionMs": Int((p.currentTime * 1000).rounded()),
             "durationMs": Int((p.duration * 1000).rounded()),
             "bufferedMs": Int((p.duration * Double(p.bufferProgress) * 1000).rounded()),
+            "bufferedPositionMs": Int((p.bufferedPosition * 1000).rounded()),
             "isPlaying": isPlaying,
             "isBuffering": isBuffering,
             "isSubtitleLoading": p.isSubtitleLoading,
+            "rebuffers": p.rebufferCount,
         ]
+        if let bps = p.networkActivityBps { state["networkActivityBps"] = bps }
         if let range = p.seekableLiveRange {
             state["liveWindowStartMs"] = Int((range.lowerBound * 1000).rounded())
             state["liveEdgeMs"] = Int((range.upperBound * 1000).rounded())

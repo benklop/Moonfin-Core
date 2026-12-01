@@ -12,6 +12,8 @@ import '../../auth/repositories/user_repository.dart';
 import '../../auth/store/authentication_store.dart';
 import '../../auth/store/credential_store.dart';
 import '../../data/repositories/anime_marker_repository.dart';
+import '../../data/repositories/calendar_repository.dart';
+import '../../data/repositories/poster_badge_repository.dart';
 import '../../data/repositories/mdblist_repository.dart';
 import '../../data/repositories/multi_server_repository.dart';
 import '../../data/repositories/media_bar_repository.dart';
@@ -39,8 +41,8 @@ import '../../data/services/cast/google_cast_provider.dart';
 import '../../data/services/cast/native_cast_channel.dart';
 import '../../data/services/cast/remote_session_cast_provider.dart';
 import '../../data/services/achievements_service.dart';
-import '../../data/services/plugin_sync_service.dart';
 import '../../data/services/incomplete_recordings_service.dart';
+import '../../data/services/recording_owners_service.dart';
 import '../../data/services/server_messages_service.dart';
 import '../../data/services/server_pin_service.dart';
 import '../../data/services/retro_artwork/retro_artwork_activity_gate.dart';
@@ -49,6 +51,7 @@ import '../../data/services/retro_artwork/retro_artwork_disk_cache.dart';
 import '../../data/services/connectivity_service.dart';
 import '../../data/services/custom_external_lists_service.dart';
 import '../../data/services/download_service.dart';
+import '../../data/services/item_membership_service.dart';
 import '../../data/services/remove_watched_service.dart';
 import '../../data/services/row_data_source.dart';
 import '../../data/services/socket_handler.dart';
@@ -60,6 +63,7 @@ import '../../data/viewmodels/media_bar_view_model.dart';
 import '../../data/viewmodels/seerr_discover_view_model.dart';
 import '../../playback/current_playing_item.dart';
 import '../../playback/external_player_service.dart';
+import '../../playback/remote_media_notification_service.dart';
 import '../../preference/seerr_preferences.dart';
 import '../../preference/user_preferences.dart';
 import '../../ui/navigation/app_router.dart';
@@ -67,7 +71,9 @@ import '../../ui/navigation/destinations.dart';
 import '../../ui/screensaver/screensaver_controller.dart';
 import '../../ui/screens/home/home_view_model.dart';
 import '../../ui/screens/setup/setup_wizard_gate.dart';
+import '../../ui/widgets/finished_download_dialog.dart';
 import '../../watch_party/silo_watch_party_manager.dart';
+import '../../watch_party/watch_party_rooms_service.dart';
 
 final _getIt = GetIt.instance;
 
@@ -87,9 +93,12 @@ void resetUserScopedSingletons() {
   unregister<MediaBarRepository>();
   unregister<TmdbRepository>();
   unregister<MdbListRepository>();
+  unregister<CalendarRepository>();
   unregister<AnimeMarkerRepository>();
+  unregister<PosterBadgeRepository>();
   unregister<RowDataSource>();
   RowDataSource.clearRecommendationCache();
+  ItemMembershipService.instance.clearCache();
   unregister<ItemMutationRepository>();
   unregister<SearchRepository>();
   unregister<UserViewsRepository>();
@@ -102,6 +111,9 @@ void resetUserScopedSingletons() {
   // A Watch Party room belongs to the session that joined it.
   if (_getIt.isRegistered<SiloWatchPartyManager>()) {
     _getIt<SiloWatchPartyManager>().onSessionChanged();
+  }
+  if (_getIt.isRegistered<WatchPartyRoomsService>()) {
+    _getIt<WatchPartyRoomsService>().reset();
   }
 
   _registerUserScopedSingletons();
@@ -123,6 +135,11 @@ Future<bool?> _serverRefusesUser() async {
     return e.response?.statusCode == 403 ? true : null;
   }
 }
+
+/// The signed in user's access window from the Moonfin plugin, judged on the
+/// server's clock, or null when the server can't say.
+Future<AccessWindow?> _loadAccessWindow() =>
+    _getIt<MediaServerClient>().usersApi.getAccessWindow();
 
 /// Stops whatever is playing when the user's access schedule closes.
 Future<void> _stopPlaybackForAccessSchedule() async {
@@ -150,7 +167,6 @@ void registerAppModule() {
     () => openDefaultRetroArtworkDiskCache(),
     dispose: (cache) => cache.dispose(),
   );
-  _getIt.registerLazySingleton(() => SocketHandler());
   _getIt.registerLazySingleton(() => CustomExternalListsService());
   _getIt.registerLazySingleton(
     () => BackgroundService(),
@@ -173,6 +189,7 @@ void registerAppModule() {
       loadSchedules: _loadAccessSchedules,
       onBlocked: _stopPlaybackForAccessSchedule,
       serverRefuses: _serverRefusesUser,
+      loadAccessWindow: _loadAccessWindow,
     );
     // An administrator has no schedule to enforce.
     String? watched(User? user) =>
@@ -222,9 +239,6 @@ void registerAppModule() {
     dispose: (service) => service.dispose(),
   );
   _getIt.registerLazySingleton(
-    () => PluginSyncService(_getIt<UserPreferences>(), _getIt()),
-  );
-  _getIt.registerLazySingleton(
     () => AchievementsService(),
     dispose: (service) => service.dispose(),
   );
@@ -237,6 +251,14 @@ void registerAppModule() {
   );
   _getIt.registerLazySingleton(
     () => IncompleteRecordingsService(
+      client: () => _getIt.isRegistered<MediaServerClient>()
+          ? _getIt<MediaServerClient>()
+          : null,
+    ),
+    dispose: (service) => service.dispose(),
+  );
+  _getIt.registerLazySingleton(
+    () => RecordingOwnersService(
       client: () => _getIt.isRegistered<MediaServerClient>()
           ? _getIt<MediaServerClient>()
           : null,
@@ -265,17 +287,14 @@ void registerAppModule() {
             serverId: serverId,
           ),
       signedInServer: () {
-        if (!_getIt.isRegistered<MediaServerClient>()) return null;
         if (_getIt.isRegistered<ConnectivityService>() &&
             !_getIt<ConnectivityService>().canReachServer) {
           return null;
         }
-        final client = _getIt<MediaServerClient>();
-        return (
-          client: client,
-          serverId: _getIt<MediaServerClientFactory>().serverIdOf(client),
-        );
+        return _activeServer();
       },
+      activeServer: _activeServer,
+      askToDelete: askToDeleteFinishedDownload,
       syncInFlight: () =>
           _getIt.isRegistered<ConnectivityService>() &&
           _getIt<ConnectivityService>().isSyncing,
@@ -284,8 +303,29 @@ void registerAppModule() {
     dispose: (service) => service.dispose(),
   );
   _getIt.registerLazySingleton(() => const ExternalPlayerService());
+  _getIt.registerLazySingleton(
+    () => RemoteMediaNotificationService(
+      socketHandler: _getIt<SocketHandler>(),
+      castService: _getIt<CastService>(),
+      prefs: _getIt<UserPreferences>(),
+      activeClient: () => _getIt.isRegistered<MediaServerClient>()
+          ? _getIt<MediaServerClient>()
+          : null,
+      clientFactory: _getIt<MediaServerClientFactory>(),
+    ),
+    dispose: (service) => service.dispose(),
+  );
 
   _registerUserScopedSingletons();
+}
+
+SignedInServer? _activeServer() {
+  if (!_getIt.isRegistered<MediaServerClient>()) return null;
+  final client = _getIt<MediaServerClient>();
+  return (
+    client: client,
+    serverId: _getIt<MediaServerClientFactory>().serverIdOf(client),
+  );
 }
 
 void _registerUserScopedSingletons() {
@@ -329,7 +369,15 @@ void _registerUserScopedSingletons() {
     dispose: (repository) => repository.dispose(),
   );
   _getIt.registerLazySingleton(
+    () => CalendarRepository(_getIt<MediaServerClient>()),
+    dispose: (repository) => repository.dispose(),
+  );
+  _getIt.registerLazySingleton(
     () => AnimeMarkerRepository(_getIt<MediaServerClient>()),
+    dispose: (repository) => repository.dispose(),
+  );
+  _getIt.registerLazySingleton(
+    () => PosterBadgeRepository(_getIt<MediaServerClient>()),
     dispose: (repository) => repository.dispose(),
   );
   _getIt.registerLazySingleton(

@@ -1,4 +1,6 @@
 import 'dart:async';
+import 'dart:convert';
+import 'dart:math' as math;
 
 import 'package:flutter/cupertino.dart';
 import 'package:flutter/material.dart';
@@ -9,10 +11,12 @@ import 'package:jellyfin_preference/jellyfin_preference.dart';
 import 'package:moonfin_design/moonfin_design.dart';
 import 'package:playback_core/playback_core.dart';
 import 'package:server_core/server_core.dart';
+import 'package:server_silo/server_silo.dart';
 
 import '../../../playback/subtitle_style.dart';
 import '../../../data/models/aggregated_item.dart';
 import '../../../data/utils/chapter_markers.dart';
+import '../../../data/utils/episode_cast_utils.dart';
 import '../../../data/utils/server_trickplay.dart';
 import '../../../data/utils/trickplay_headers.dart';
 import '../../../data/models/trickplay_info.dart';
@@ -24,9 +28,17 @@ import '../../../auth/repositories/user_repository.dart';
 import '../../../playback/cinema_skip_controller.dart';
 import '../../../playback/apple_player_ui.dart';
 import '../../../playback/native_apple_player_backend.dart';
+import '../../../playback/now_playing_artwork.dart';
+import '../../../playback/paused_background_exit.dart';
 import '../../../playback/appletv_subtitles.dart';
+import '../../../playback/appletv_track_options.dart';
+import '../../../playback/rewind_subtitles.dart';
+import '../../../playback/subtitle_cue_loader.dart';
 import '../../../playback/playback_info_sections.dart';
 import '../../../syncplay/syncplay_manager.dart';
+import '../../../watch_party/silo_watch_party_manager.dart';
+import '../../widgets/watch_party/watch_party_player_overlay.dart';
+import '../watch_party/silo_watch_party_screen.dart';
 import '../../theme/app_theme_controller.dart';
 import '../../screensaver/screensaver_controller.dart';
 import '../../navigation/app_router.dart';
@@ -38,10 +50,12 @@ import '../../../util/remote_subtitle_labels.dart';
 import '../../../util/subtitle_appearance_schedule.dart';
 import '../../../util/episode_playability.dart';
 import '../../../util/overview_text.dart';
+import '../../../platform/pip_service.dart';
 import '../../../util/platform_detection.dart';
 import 'appletv_playback_prompt_controller.dart';
 import 'episode_browser.dart';
 import 'osd_buttons.dart';
+import 'playback_ended_by_server.dart';
 
 class AppleTvPlayerHostScreen extends StatefulWidget {
   const AppleTvPlayerHostScreen({super.key});
@@ -51,13 +65,21 @@ class AppleTvPlayerHostScreen extends StatefulWidget {
       _AppleTvPlayerHostScreenState();
 }
 
-class _AppleTvPlayerHostScreenState extends State<AppleTvPlayerHostScreen> {
+class _AppleTvPlayerHostScreenState extends State<AppleTvPlayerHostScreen>
+    with WidgetsBindingObserver {
   StreamSubscription<void>? _exitSub;
   StreamSubscription<void>? _queueSub;
   StreamSubscription<void>? _sessionEndedSub;
+  StreamSubscription<String>? _endedByServerSub;
+  StreamSubscription<dynamic>? _finishedItemStopSub;
+  String? _lastMarkedPlayedItemId;
   StreamSubscription<PlaybackBringupState>? _bringupSub;
+  StreamSubscription<bool>? _reconnectingSub;
   StreamSubscription<Map<String, dynamic>>? _actionSub;
   bool _exiting = false;
+  // The item an exit marked finished. A remote can move the queue before
+  // dispose stops it, and only this item should count as watched.
+  Object? _finishedExitItem;
   final Map<String, List<Map<String, dynamic>>> _castCache = {};
   String? _castResolving;
   AppleTvPlaybackPromptController? _prompts;
@@ -66,6 +88,7 @@ class _AppleTvPlayerHostScreenState extends State<AppleTvPlayerHostScreen> {
   String? _deviceLabel;
   final _chaptersFetchedItemIds = <String>{};
   StreamSubscription<Duration>? _positionSub;
+  RewindSubtitles? _rewindSubtitles;
   UserPreferences? _prefsListened;
   (SubtitleStyle, double, double, int)? _lastSubtitleStyle;
   String _lastTrickplayPrefs = '';
@@ -75,6 +98,14 @@ class _AppleTvPlayerHostScreenState extends State<AppleTvPlayerHostScreen> {
   int _trickplayLoadGeneration = 0;
   static const int _trickplayFrameWidth = 320;
   SyncPlayManager? _syncPlay;
+  SiloWatchPartyManager? _party;
+  StreamSubscription<WatchPartyToast>? _partyToastSub;
+  StreamSubscription<WatchPartyReaction>? _partyReactionSub;
+  bool _followingParty = false;
+  String? _lastPartyPayload;
+  bool _partyGlyphsSent = false;
+  Timer? _partyWaitTicker;
+  final Set<WatchPartyChatEntry> _partyChatSeen = {};
   AppThemeController? _themeController;
   ScreensaverController? _screensaverController;
   StreamSubscription<bool>? _screensaverPlayingSub;
@@ -82,6 +113,17 @@ class _AppleTvPlayerHostScreenState extends State<AppleTvPlayerHostScreen> {
   EpisodeBrowserController? _episodeBrowser;
   bool _episodeBrowserShown = false;
   late final CinemaSkipController _cinemaSkip;
+  late final _pausedBackgroundExit = PausedBackgroundExit(
+    // Picture in picture or a group still needs the player.
+    mayClose: () =>
+        !_exiting &&
+        (_manager?.state.isPaused ?? false) &&
+        !(GetIt.instance.isRegistered<PipService>() &&
+            GetIt.instance<PipService>().isInPiP) &&
+        _syncPlay?.state.enabled != true &&
+        !_followingParty,
+    close: () => unawaited(_closeInBackground()),
+  );
 
   bool get _isCinemaPreroll =>
       _rawDataForQueueItem(_manager?.queueService.currentItem)?['__moonfinIsPreroll'] ==
@@ -149,6 +191,7 @@ class _AppleTvPlayerHostScreenState extends State<AppleTvPlayerHostScreen> {
   @override
   void initState() {
     super.initState();
+    if (PlatformDetection.isIOS) WidgetsBinding.instance.addObserver(this);
     unawaited(playbackDeviceLabel().then((label) => _deviceLabel = label));
     _cinemaSkip = CinemaSkipController(
       onSkip: () => _manager?.nextInQueue() ?? Future<void>.value(),
@@ -174,9 +217,29 @@ class _AppleTvPlayerHostScreenState extends State<AppleTvPlayerHostScreen> {
       _queueSub = manager.queueService.queueChangedStream.listen(
         (_) => _onQueueChanged(),
       );
+      _endedByServerSub = manager.endedByServerStream.listen((message) {
+        if (mounted) showPlaybackEndedByServer(context, message);
+      });
       _sessionEndedSub = manager.sessionEndedStream.listen(
         (_) => _handleExit(),
       );
+      _finishedItemStopSub = manager.finishedItemStopStream.listen((item) {
+        final itemId = _itemIdForQueueItem(item);
+        if (itemId != null && itemId.isNotEmpty) {
+          _markPlayed(itemId, item: item);
+        }
+      });
+      _reconnectingSub = manager.reconnectingStream.listen((reconnecting) {
+        if (!mounted) return;
+        unawaited(
+          _backend?.setReconnecting(
+                reconnecting
+                    ? AppLocalizations.of(context).watchPartyReconnecting
+                    : null,
+              ) ??
+              Future<void>.value(),
+        );
+      });
       _bringupSub = manager.bringupStateStream.listen((state) {
         if (mounted) {
           setState(() => _bringupState = state);
@@ -195,10 +258,11 @@ class _AppleTvPlayerHostScreenState extends State<AppleTvPlayerHostScreen> {
         _syncCinemaSkip();
       });
       _positionSub = manager.state.positionStream.listen((position) {
-        if (!_isCinemaPreroll || !_cinemaSkip.enabled) {
+        if (!_exiting && (!_isCinemaPreroll || !_cinemaSkip.enabled)) {
           _prompts?.onPositionTick(position, manager.state.duration);
         }
         _syncCinemaSkip();
+        _rewindSubtitles?.onPosition(position);
       });
     }
     try {
@@ -212,6 +276,15 @@ class _AppleTvPlayerHostScreenState extends State<AppleTvPlayerHostScreen> {
         queueSnapshot: _queueSnapshot,
         segmentService: () => _segmentService,
       );
+      if (manager != null) {
+        _rewindSubtitles = RewindSubtitles(
+          manager,
+          prefs,
+          onChanged: () {
+            if (mounted) _pushMetadata();
+          },
+        );
+      }
       _prefsListened = prefs;
       _lastTrickplayPrefs = _trickplayPrefsSnapshot(prefs);
       _lastTimeSlots = _timeSlotsSnapshot(prefs);
@@ -224,8 +297,24 @@ class _AppleTvPlayerHostScreenState extends State<AppleTvPlayerHostScreen> {
       _syncPlay = GetIt.instance<SyncPlayManager>();
       _syncPlay!.addListener(_onSyncPlayChanged);
     }
+    if (GetIt.instance.isRegistered<SiloWatchPartyManager>()) {
+      final party = _party = GetIt.instance<SiloWatchPartyManager>();
+      _followingParty = party.controlsPlayback;
+      // Only what arrives from now on shows over the video.
+      _partyChatSeen.addAll(party.chat);
+      party.addListener(_onPartyChanged);
+      _partyToastSub = party.toasts.listen(_onPartyToast);
+      _partyReactionSub = party.reactions.listen(
+        (r) => _sendPartyEvent({
+          'type': 'reaction',
+          'kind': r.reaction,
+          'name': r.name,
+        }),
+      );
+    }
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted) return;
+      _pushParty();
       _loadSegmentsForCurrentItem();
       _pushMetadata();
       _pushSubtitleStyle();
@@ -287,6 +376,7 @@ class _AppleTvPlayerHostScreenState extends State<AppleTvPlayerHostScreen> {
         'stillWatchingContinue': l10n.stillWatchingContinue,
         'stillWatchingStop': l10n.stillWatchingStop,
         'fetchingSubtitles': l10n.fetchingSubtitles,
+        'paused': l10n.paused,
       }),
     );
   }
@@ -346,6 +436,11 @@ class _AppleTvPlayerHostScreenState extends State<AppleTvPlayerHostScreen> {
         fontSize: style.fontSize,
         fontWeight: style.fontWeight,
         verticalOffset: style.verticalOffset,
+        strokeScale: style.strokeScale,
+        shadowColor: style.shadowColor,
+        shadowOffset: style.shadowOffset,
+        shadowBlur: style.shadowBlur,
+        fontFamily: style.fontFamily,
       );
     } catch (_) {}
   }
@@ -411,6 +506,22 @@ class _AppleTvPlayerHostScreenState extends State<AppleTvPlayerHostScreen> {
 
 
 
+  String? _nowPlayingArtworkUrlForItem(dynamic item) {
+    if (item is! AggregatedItem && item is! Map) return null;
+    final raw = _rawDataForQueueItem(item);
+    final client = _clientForQueueItem(item);
+    if (raw == null || client == null) return null;
+    try {
+      return nowPlayingArtworkUrl(
+        client.imageApi,
+        raw,
+        itemId: _itemIdForQueueItem(item),
+      );
+    } catch (_) {
+      return null;
+    }
+  }
+
   Map<String, dynamic>? _rawDataForQueueItem(dynamic item) {
     if (item is AggregatedItem) return item.rawData;
     if (item is Map) return item.cast<String, dynamic>();
@@ -443,40 +554,6 @@ class _AppleTvPlayerHostScreenState extends State<AppleTvPlayerHostScreen> {
     } catch (_) {
       return null;
     }
-  }
-
-  String _artworkUrlForItem(dynamic item) {
-    final raw = _rawDataForQueueItem(item);
-    final itemId = _itemIdForQueueItem(item);
-    final imageApi = _clientForQueueItem(item)?.imageApi;
-    if (raw == null || itemId == null || itemId.isEmpty || imageApi == null) {
-      return '';
-    }
-    final imageTags = raw['ImageTags'] as Map?;
-    final primaryTag = (imageTags?['Primary'] as String?)?.trim();
-    final thumbTag = (imageTags?['Thumb'] as String?)?.trim();
-    final backdropTags = raw['BackdropImageTags'] as List?;
-    final backdropTag = backdropTags?.isNotEmpty == true
-        ? backdropTags!.first.toString().trim()
-        : null;
-    if (primaryTag != null && primaryTag.isNotEmpty) {
-      return imageApi.getPrimaryImageUrl(
-        itemId,
-        maxHeight: 420,
-        tag: primaryTag,
-      );
-    }
-    if (thumbTag != null && thumbTag.isNotEmpty) {
-      return imageApi.getThumbImageUrl(itemId, maxWidth: 960, tag: thumbTag);
-    }
-    if (backdropTag != null && backdropTag.isNotEmpty) {
-      return imageApi.getBackdropImageUrl(
-        itemId,
-        maxWidth: 1280,
-        tag: backdropTag,
-      );
-    }
-    return '';
   }
 
   List<Map<String, dynamic>> _streamInfoSections(PlaybackManager manager) {
@@ -606,6 +683,7 @@ class _AppleTvPlayerHostScreenState extends State<AppleTvPlayerHostScreen> {
     prefs.get(UserPreferences.trickPlayVerticalPositionPercent),
     prefs.get(UserPreferences.trickPlayFollowScrubPosition),
     prefs.get(UserPreferences.trickPlayPauseWhileScrubbing),
+    prefs.get(UserPreferences.appleTvClickpadSeekMode).name,
   ].join('|');
 
   String _timeSlotsSnapshot(UserPreferences prefs) =>
@@ -670,8 +748,8 @@ class _AppleTvPlayerHostScreenState extends State<AppleTvPlayerHostScreen> {
     if (item is! AggregatedItem) return false;
     if (item.people.isNotEmpty) return true;
     return item.type == 'Episode' &&
-        item.seriesId != null &&
-        item.seriesId!.isNotEmpty;
+        ((item.seriesId != null && item.seriesId!.isNotEmpty) ||
+            (item.seasonId != null && item.seasonId!.isNotEmpty));
   }
 
   bool _canFavorite(dynamic item) {
@@ -711,6 +789,23 @@ class _AppleTvPlayerHostScreenState extends State<AppleTvPlayerHostScreen> {
         item.type != 'Photo' &&
         item.type != 'Book' &&
         !isAudio;
+  }
+
+  Future<void> _sendSubtitleCues(
+    PlaybackManager manager, {
+    required bool secondary,
+  }) async {
+    final item = manager.queueService.currentItem;
+    final cues = await SubtitleCueLoader.load(
+      manager,
+      secondary
+          ? manager.secondarySubtitleStreamIndex
+          : manager.subtitleStreamIndex,
+      client: item is AggregatedItem ? _clientForQueueItem(item) : null,
+      itemId: item is AggregatedItem ? item.id : null,
+    );
+    if (!mounted) return;
+    await _backend?.showSubtitleCues(cues ?? const [], secondary: secondary);
   }
 
   void _searchRemoteSubtitles() {
@@ -880,12 +975,18 @@ class _AppleTvPlayerHostScreenState extends State<AppleTvPlayerHostScreen> {
     }();
   }
 
-  List<Map<String, dynamic>> _castPeople(dynamic item) {
+  List<Map<String, dynamic>> _castPeople(
+    dynamic item, {
+    bool resolveCast = true,
+  }) {
     final imageApi = _clientForQueueItem(item)?.imageApi;
     if (imageApi == null) return const [];
     final itemId = _itemIdForQueueItem(item);
     if (itemId != null && _castCache.containsKey(itemId)) {
       return _castCache[itemId]!;
+    }
+    if (resolveCast && item is AggregatedItem && item.type == 'Episode') {
+      _resolveCastAsync(item);
     }
     final raw = _rawDataForQueueItem(item);
     final people = (raw?['People'] as List?)?.cast<Map<String, dynamic>>();
@@ -896,14 +997,12 @@ class _AppleTvPlayerHostScreenState extends State<AppleTvPlayerHostScreen> {
   void _resolveCastAsync(dynamic item) {
     if (item is! AggregatedItem) return;
     final itemId = item.id;
-    if (_castCache.containsKey(itemId) ||
-        _castResolving == itemId ||
-        item.people.isNotEmpty) {
+    if (_castCache.containsKey(itemId) || _castResolving == itemId) {
       return;
     }
     if (item.type != 'Episode' ||
-        item.seriesId == null ||
-        item.seriesId!.isEmpty) {
+        ((item.seriesId == null || item.seriesId!.isEmpty) &&
+            (item.seasonId == null || item.seasonId!.isEmpty))) {
       return;
     }
     final client = _clientForQueueItem(item);
@@ -911,17 +1010,23 @@ class _AppleTvPlayerHostScreenState extends State<AppleTvPlayerHostScreen> {
     _castResolving = itemId;
     () async {
       try {
-        final seriesData = await client.itemsApi.getItem(item.seriesId!);
-        final people = (seriesData['People'] as List?)
-            ?.cast<Map<String, dynamic>>();
-        _castCache[itemId] = (people == null || people.isEmpty)
-            ? const []
-            : _mapPeople(people, client.imageApi);
+        final parentActors = await resolveParentCast(
+          client: client,
+          seasonId: item.seasonId,
+          seriesId: item.seriesId,
+        );
+        final merged = mergeEpisodePeople(
+          episodePeople: item.people,
+          parentActors: parentActors,
+        );
+        if (merged.isNotEmpty || item.people.isNotEmpty) {
+          _castCache[itemId] = _mapPeople(merged, client.imageApi);
+        }
       } catch (_) {
-        _castCache[itemId] = const [];
+        // Leave uncached on error so a subsequent playback event can retry
       } finally {
         _castResolving = null;
-        if (mounted) _pushMetadata();
+        if (mounted) _pushMetadata(skipCastResolutionForId: itemId);
       }
     }();
   }
@@ -931,6 +1036,31 @@ class _AppleTvPlayerHostScreenState extends State<AppleTvPlayerHostScreen> {
     _manager?.currentOfflineMetadata,
     mediaSourceId: _manager?.currentResolution?.mediaSourceId,
   );
+
+  /// [chapters] with each one's frame for the native chapter row, or an
+  /// empty url where the server has none.
+  List<Map<String, dynamic>> _withChapterImages(
+    dynamic item,
+    List<Map<String, dynamic>> chapters,
+  ) {
+    final imageApi = _clientForQueueItem(item)?.imageApi;
+    if (item is! AggregatedItem || imageApi == null) return chapters;
+    final raw = itemChaptersForSource(
+      item,
+      _manager?.currentResolution?.mediaSourceId,
+    );
+    return [
+      for (var i = 0; i < chapters.length; i++)
+        {
+          ...chapters[i],
+          'imageUrl': switch (i < raw.length ? raw[i]['ImageTag'] : null) {
+            final String tag when tag.isNotEmpty => imageApi
+                .getChapterImageUrl(item.id, index: i, maxWidth: 480, tag: tag),
+            _ => '',
+          },
+        },
+    ];
+  }
 
   /// Hands the current item's chapter starts to the manager, which steps
   /// previous and next through them before it steps through the queue. Runs
@@ -978,7 +1108,7 @@ class _AppleTvPlayerHostScreenState extends State<AppleTvPlayerHostScreen> {
       final prefs = GetIt.instance<UserPreferences>();
       final service = MediaSegmentService(
         client,
-        FeatureDetector(serverType: client.serverType, serverVersion: ''),
+        client.features,
         prefs,
       );
       _segmentService = service;
@@ -1107,14 +1237,16 @@ class _AppleTvPlayerHostScreenState extends State<AppleTvPlayerHostScreen> {
     );
   }
 
-  void _markPlayed(String itemId) {
-    final item = _manager?.queueService.currentItem;
+  void _markPlayed(String itemId, {dynamic item}) {
+    if (_lastMarkedPlayedItemId == itemId) return;
+    _lastMarkedPlayedItemId = itemId;
+    final target = item ?? _manager?.queueService.currentItem;
     try {
-      final client = _clientForQueueItem(item);
+      final client = _clientForQueueItem(target);
       if (client == null) return;
       final mutations = ItemMutationRepository(client);
       unawaited(mutations.setPlayed(itemId, isPlayed: true).catchError((_) {}));
-      final raw = _rawDataForQueueItem(item);
+      final raw = _rawDataForQueueItem(target);
       if (raw != null) {
         final existingUserData = raw['UserData'];
         final userData = existingUserData is Map<String, dynamic>
@@ -1123,6 +1255,8 @@ class _AppleTvPlayerHostScreenState extends State<AppleTvPlayerHostScreen> {
                   ? existingUserData.cast<String, dynamic>()
                   : <String, dynamic>{});
         userData['Played'] = true;
+        userData['PlaybackPositionTicks'] = 0;
+        userData['PlayedPercentage'] = null;
         raw['UserData'] = userData;
       }
     } catch (_) {}
@@ -1142,57 +1276,18 @@ class _AppleTvPlayerHostScreenState extends State<AppleTvPlayerHostScreen> {
         ((raw?['Taglines'] as List?)?.firstOrNull as String?)?.trim() ??
         '';
     if (overview.isEmpty) return null;
-    return {'overview': overview, 'imageUrl': _artworkUrlForItem(item)};
+    return {'overview': overview};
   }
 
-  List<Map<String, dynamic>> _trackOptions(
-    List<Map<String, dynamic>> streams,
-    int? selectedIndex, {
-    required bool audio,
-  }) {
-    final options = <Map<String, dynamic>>[];
-    for (final s in streams) {
-      final index = (s['Index'] as int?) ?? -1;
-      final displayTitle = s['DisplayTitle'] as String?;
-      final title = s['Title'] as String?;
-      final language = s['Language'] as String?;
-      final codec = s['Codec'] as String?;
-      final label = displayTitle ?? title ?? language ?? 'Track';
-      final String subtitle;
-      if (audio) {
-        subtitle = [
-          if (language != null && displayTitle != null) language,
-          if (codec != null) codec.toUpperCase(),
-          if (s['Channels'] != null) '${s['Channels']}ch',
-        ].join(' · ');
-      } else {
-        final subtitleType =
-            ((codec == null || codec.isEmpty) ? 'Unknown' : codec)
-                .toUpperCase();
-        final deliveryMethod = (s['DeliveryMethod'] as String?)
-            ?.trim()
-            .toLowerCase();
-        final location = s['IsExternal'] == true
-            ? 'External'
-            : (deliveryMethod == 'embed' ? 'Embedded' : 'Internal');
-        subtitle = '$subtitleType · $location';
-      }
-      options.add({
-        'index': index,
-        'label': label,
-        'subtitle': subtitle,
-        'selected': index == selectedIndex,
-      });
-    }
-    return options;
-  }
-
-  void _pushMetadata() {
+  void _pushMetadata({String? skipCastResolutionForId}) {
     final manager = _manager;
     final backend = _backend;
     if (manager == null || backend == null) return;
 
     final item = manager.queueService.currentItem;
+    final resolveCast =
+        skipCastResolutionForId == null ||
+        _itemIdForQueueItem(item) != skipCastResolutionForId;
     final chapters = _currentChapters();
 
     String topTitle = '';
@@ -1273,7 +1368,7 @@ class _AppleTvPlayerHostScreenState extends State<AppleTvPlayerHostScreen> {
     backend.setUiMetadata(
       topTitle: topTitle,
       topSubtitle: topSubtitle,
-      chapters: chapters,
+      chapters: _withChapterImages(item, chapters),
       showChapterMarkers: _prefBool(
         UserPreferences.showChapterMarkers,
         defaultValue: false,
@@ -1282,12 +1377,15 @@ class _AppleTvPlayerHostScreenState extends State<AppleTvPlayerHostScreen> {
       hasNext: manager.queueService.hasNext,
       skipForwardMs: skipForwardMs,
       skipBackMs: skipBackMs,
-      audioTracks: _trackOptions(
+      clickpadSeekMode:
+          _prefsListened?.get(UserPreferences.appleTvClickpadSeekMode) ??
+          AppleTvClickpadSeekMode.always,
+      audioTracks: appleTvTrackOptions(
         audioStreams,
         manager.audioStreamIndex,
         audio: true,
       ),
-      subtitleTracks: _trackOptions(
+      subtitleTracks: appleTvTrackOptions(
         subtitleStreams,
         manager.subtitleStreamIndex,
         audio: false,
@@ -1296,7 +1394,7 @@ class _AppleTvPlayerHostScreenState extends State<AppleTvPlayerHostScreen> {
         manager: manager,
         prefs: GetIt.instance<UserPreferences>(),
         l10n: AppLocalizations.of(context),
-        tracks: _trackOptions(
+        tracks: appleTvTrackOptions(
           subtitleStreams,
           manager.secondarySubtitleStreamIndex,
           audio: false,
@@ -1304,6 +1402,7 @@ class _AppleTvPlayerHostScreenState extends State<AppleTvPlayerHostScreen> {
         sourceStreams: subtitleStreams,
       ),
       logoUrl: _logoUrlForItem(item),
+      artworkUrl: _nowPlayingArtworkUrlForItem(item),
       streamInfoSections: _streamInfoSections(manager),
       streamInfoTitle: AppLocalizations.of(context).playbackInformation,
       streamInfoDroppedFramesLabel: AppLocalizations.of(
@@ -1311,7 +1410,7 @@ class _AppleTvPlayerHostScreenState extends State<AppleTvPlayerHostScreen> {
       ).playbackInfoDroppedFrames,
       trickplay: _trickplayPayload(item, manager),
       hasCast: _hasCastCrew(item),
-      castPeople: _castPeople(item),
+      castPeople: _castPeople(item, resolveCast: resolveCast),
       pauseMeta: _pauseMetaPayload(item),
       selectedBitrateMbps: manager.maxBitrateOverrideMbps ?? -1,
       canFavorite: _canFavorite(item),
@@ -1323,7 +1422,7 @@ class _AppleTvPlayerHostScreenState extends State<AppleTvPlayerHostScreen> {
       transportDocked: _transportDocked(),
     );
 
-    _resolveCastAsync(item);
+    if (resolveCast) _resolveCastAsync(item);
   }
 
   int _prefInt(Preference<int> pref, {required int defaultValue}) {
@@ -1367,7 +1466,7 @@ class _AppleTvPlayerHostScreenState extends State<AppleTvPlayerHostScreen> {
   bool _canBrowseEpisodes(dynamic item) => canBrowseEpisodes(
     item,
     offline: _manager?.isOfflinePlayback ?? false,
-    inSyncPlay: _syncPlay?.state.enabled == true,
+    inSyncPlay: _syncPlay?.state.enabled == true || _followingParty,
   );
 
   void _openEpisodeBrowser() {
@@ -1494,12 +1593,205 @@ class _AppleTvPlayerHostScreenState extends State<AppleTvPlayerHostScreen> {
     };
   }
 
+  /// The room the player follows, with every label the party UI shows, or
+  /// null outside a party.
+  Map<String, dynamic>? _watchPartyPayload() {
+    final party = _party;
+    final room = party?.room;
+    if (party == null || room == null || !party.controlsPlayback) return null;
+    final l10n = AppLocalizations.of(context);
+    final moonbase = party.isMoonbase;
+    final connected = room.members.where((m) => m.connected).toList();
+    final host = room.members.where((m) => m.isHost).firstOrNull;
+    final next = connected.where((m) => !m.isSelf).firstOrNull;
+    String initial(String name) =>
+        name.isEmpty ? '?' : name.characters.first.toUpperCase();
+    Map<String, dynamic> member(SiloRoomMember m) {
+      final status = m.connected ? m.status : 'not_watching';
+      return {
+        'name': [
+          m.isSelf ? l10n.syncPlayParticipantYou : m.displayName,
+          if (m.isHost) l10n.watchPartyHost,
+        ].join(' · '),
+        'initial': initial(m.displayName),
+        'status': watchPartyStatusLabel(l10n, status) ?? '',
+        'statusColor': watchPartyStatusColor(status).toARGB32(),
+      };
+    }
+
+    final countdownTo = moonbase ? party.countdownTo : null;
+    final waitingSince = moonbase && countdownTo == null
+        ? party.waitingSince
+        : null;
+    final waitingOn = connected.where((m) => m.status != 'ready').toList();
+    return {
+      'title': host == null
+          ? l10n.watchParty
+          : l10n.watchPartyHostsParty(host.displayName),
+      'subtitle': l10n.watchPartyWatchingCount(connected.length),
+      'chat': moonbase && room.chatEnabled,
+      'reactions': moonbase && room.reactionsEnabled,
+      'members': [for (final m in room.members) member(m)],
+      if (waitingSince != null) ...{
+        'waitingTitle': waitingOn.length == 1
+            ? l10n.watchPartyWaitingFor(waitingOn.single.displayName)
+            : l10n.watchPartyWaitingForCount(waitingOn.length),
+        'waitingDetail': l10n.watchPartyStartingAnyway(
+          math.max(0, 10 - DateTime.now().difference(waitingSince).inSeconds),
+        ),
+        'waitingFaces': [
+          for (final m in connected)
+            {'initial': initial(m.displayName), 'ready': m.status == 'ready'},
+        ],
+      },
+      'countdownTo': ?countdownTo?.millisecondsSinceEpoch,
+      'leaveLabel': room.isHost && next != null
+          ? l10n.watchPartyLeaveHandsOver(next.displayName)
+          : l10n.watchPartyLeave,
+      if (room.isHost) 'endLabel': l10n.watchPartyEnd,
+      'strings': {
+        'button': l10n.watchParty,
+        'type': l10n.watchPartyType,
+        'backToClose': l10n.watchPartyBackToClose,
+        'chatTitle': l10n.watchPartyChat,
+        'sendToParty': l10n.watchPartySendToParty,
+        'send': l10n.send,
+        'cancel': l10n.cancel,
+        'startingTogether': l10n.watchPartyStartingTogether,
+      },
+      'replies': [
+        l10n.watchPartyReplyHaha,
+        l10n.watchPartyReplyNoWay,
+        l10n.watchPartyReplyPausePlease,
+        l10n.watchPartyReplyBrb,
+        l10n.watchPartyReplyAgain,
+      ],
+      'reactionNames': {
+        for (final kind in WatchPartyReaction.kinds)
+          kind: watchPartyReactionName(l10n, kind),
+      },
+    };
+  }
+
+  /// Sends the room when it changed, ticking each second through the wait
+  /// for everyone's player so its countdown line stays current.
+  void _pushParty() {
+    final backend = _backend;
+    if (backend == null || !mounted) return;
+    final payload = _watchPartyPayload();
+    if (payload?['waitingTitle'] != null) {
+      _partyWaitTicker ??= Timer.periodic(
+        const Duration(seconds: 1),
+        (_) => _pushParty(),
+      );
+    } else {
+      _partyWaitTicker?.cancel();
+      _partyWaitTicker = null;
+    }
+    final key = jsonEncode(payload);
+    if (key == _lastPartyPayload) return;
+    _lastPartyPayload = key;
+    unawaited(backend.setWatchParty(payload));
+    if (payload != null && !_partyGlyphsSent) {
+      _partyGlyphsSent = true;
+      unawaited(_sendPartyGlyphs());
+    }
+  }
+
+  Future<void> _sendPartyGlyphs() async {
+    final glyphs = <String, Uint8List>{};
+    for (final kind in WatchPartyReaction.kinds) {
+      final png = await watchPartyReactionPng(kind, 128);
+      if (png != null) glyphs[kind] = png;
+    }
+    _sendPartyEvent({'type': 'glyphs', 'glyphs': glyphs});
+  }
+
+  void _sendPartyEvent(Map<String, dynamic> event) {
+    if (!mounted || _party?.isMoonbase != true) return;
+    unawaited(_backend?.showWatchPartyEvent(event) ?? Future<void>.value());
+  }
+
+  void _onPartyToast(WatchPartyToast toast) {
+    if (!mounted) return;
+    _sendPartyEvent({
+      'type': 'toast',
+      'text': watchPartyToastText(
+        AppLocalizations.of(context),
+        toast,
+        _party?.room,
+      ),
+      'icon': toast.kind.name,
+    });
+  }
+
+  void _sendNewPartyChat(SiloWatchPartyManager party) {
+    final room = party.room;
+    final fresh = party.chat.where(_partyChatSeen.add).toList();
+    if (fresh.isEmpty || room == null || !room.chatEnabled) return;
+    if (!GetIt.instance<UserPreferences>().get(
+      UserPreferences.watchPartyChatOverlay,
+    )) {
+      return;
+    }
+    final l10n = AppLocalizations.of(context);
+    for (final entry in fresh) {
+      final notice = entry.notice;
+      _sendPartyEvent({
+        'type': 'chat',
+        'name': notice == null ? entry.name : '',
+        'text': notice == null
+            ? entry.text
+            : watchPartyToastText(l10n, notice, room),
+      });
+    }
+  }
+
+  /// A party that stops playing (the host went back to the lobby, the item
+  /// finished, the party ended) takes its members back to the room.
+  void _onPartyChanged() {
+    final party = _party;
+    if (party == null || !mounted) return;
+    _sendNewPartyChat(party);
+    _pushParty();
+    if (party.controlsPlayback == _followingParty) return;
+    _followingParty = party.controlsPlayback;
+    _pushMetadata();
+    if (_followingParty) return;
+    final navigator = Navigator.of(context, rootNavigator: true);
+    _handleExit();
+    unawaited(
+      Future<void>.delayed(const Duration(milliseconds: 600), () {
+        if (party.roomScreensOpen > 0 || !navigator.mounted) return;
+        unawaited(
+          navigator.push(
+            MaterialPageRoute<void>(
+              builder: (_) => const SiloWatchPartyScreen(),
+            ),
+          ),
+        );
+      }),
+    );
+  }
+
   void _onQueueChanged() {
+    _lastMarkedPlayedItemId = null;
+    _rewindSubtitles?.reset();
     _closeEpisodeBrowser(hideNative: true);
     _prompts?.onQueueChanged();
     _syncCinemaSkip();
     _loadSegmentsForCurrentItem();
     _pushMetadata();
+  }
+
+  void _noteSeekForSubtitles(Duration from, Duration to) {
+    _rewindSubtitles?.onSeek(
+      from,
+      to,
+      streams:
+          _manager?.currentResolution?.mediaStreams ??
+          const <Map<String, dynamic>>[],
+    );
   }
 
   void _handleUiAction(Map<String, dynamic> action) {
@@ -1532,7 +1824,9 @@ class _AppleTvPlayerHostScreenState extends State<AppleTvPlayerHostScreen> {
         }
         final positionMs = (action['positionMs'] as num?)?.toInt();
         if (positionMs != null) {
-          unawaited(manager.seekTo(Duration(milliseconds: positionMs)));
+          final to = Duration(milliseconds: positionMs);
+          _noteSeekForSubtitles(manager.state.position, to);
+          unawaited(manager.seekTo(to));
           _prompts?.onUserSeeked();
         }
       case 'userSeeked':
@@ -1541,9 +1835,12 @@ class _AppleTvPlayerHostScreenState extends State<AppleTvPlayerHostScreen> {
         // about it without the player being moved a second time.
         final seekedToMs = (action['positionMs'] as num?)?.toInt();
         if (seekedToMs != null) {
-          unawaited(
-            manager.notifyExternalSeek(Duration(milliseconds: seekedToMs)),
-          );
+          final to = Duration(milliseconds: seekedToMs);
+          final fromMs = (action['fromMs'] as num?)?.toInt();
+          if (fromMs != null) {
+            _noteSeekForSubtitles(Duration(milliseconds: fromMs), to);
+          }
+          unawaited(manager.notifyExternalSeek(to));
         }
         _prompts?.onUserSeeked();
       case 'nextUpPlay':
@@ -1575,7 +1872,7 @@ class _AppleTvPlayerHostScreenState extends State<AppleTvPlayerHostScreen> {
         return;
       case 'skipSegment':
         // Ignore regular Skip Segment events during Cinema Mode trailers.
-        if (!_isCinemaPreroll || !_cinemaSkip.enabled) {
+        if (!_exiting && (!_isCinemaPreroll || !_cinemaSkip.enabled)) {
           _prompts?.handleSkipSegment();
         }
       case 'next':
@@ -1626,9 +1923,27 @@ class _AppleTvPlayerHostScreenState extends State<AppleTvPlayerHostScreen> {
         _prompts?.resolveStillWatching(shouldContinue: false);
       case 'searchSubtitles':
         _searchRemoteSubtitles();
+      case 'loadSubtitleCues':
+        unawaited(
+          _sendSubtitleCues(manager, secondary: action['secondary'] == true),
+        );
       case 'downloadSubtitle':
         final id = action['id']?.toString();
         if (id != null && id.isNotEmpty) _downloadSubtitle(id);
+      case 'partyReaction':
+        final kind = action['kind']?.toString();
+        if (kind != null) _party?.sendReaction(kind);
+        return;
+      case 'partyChat':
+        final text = action['text']?.toString().trim() ?? '';
+        if (text.isNotEmpty) _party?.sendChat(text);
+        return;
+      case 'partyLeave':
+        _party?.leave();
+        return;
+      case 'partyEnd':
+        unawaited(_party?.end() ?? Future<void>.value());
+        return;
       case 'syncplayLeave':
         unawaited(_syncPlay?.leaveGroup() ?? Future<void>.value());
       case 'syncplayIgnoreWait':
@@ -1654,9 +1969,21 @@ class _AppleTvPlayerHostScreenState extends State<AppleTvPlayerHostScreen> {
     Future<void>.delayed(const Duration(milliseconds: 300), _pushMetadata);
   }
 
-  void _handleExit() {
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) =>
+      _pausedBackgroundExit.onLifecycleChanged(state);
+
+  // The route can't finish leaving until the app is back, so the stop goes
+  // out first while the app is still running.
+  Future<void> _closeInBackground() async {
+    await _manager?.stop(userInitiated: false);
+    _handleExit();
+  }
+
+  void _handleExit({bool finished = false}) {
     if (_exiting || !mounted) return;
     _exiting = true;
+    _finishedExitItem = finished ? _manager?.queueService.currentItem : null;
     unawaited(_backend?.dismissPlayer() ?? Future<void>.value());
     if (context.canPop()) {
       context.pop();
@@ -1665,13 +1992,18 @@ class _AppleTvPlayerHostScreenState extends State<AppleTvPlayerHostScreen> {
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    _pausedBackgroundExit.dispose();
     _cinemaSkip.removeListener(_syncCinemaSkipButton);
     _cinemaSkip.dispose();
     _trickplayLoadGeneration++;
     _exitSub?.cancel();
     _queueSub?.cancel();
     _sessionEndedSub?.cancel();
+    _endedByServerSub?.cancel();
+    _finishedItemStopSub?.cancel();
     _bringupSub?.cancel();
+    _reconnectingSub?.cancel();
     _actionSub?.cancel();
     _screensaverPlayingSub?.cancel();
     _positionSub?.cancel();
@@ -1680,6 +2012,10 @@ class _AppleTvPlayerHostScreenState extends State<AppleTvPlayerHostScreen> {
     _screensaverController?.setPlaybackActive(false);
     _screensaverController?.setNativePlayerPresented(false);
     _syncPlay?.removeListener(_onSyncPlayChanged);
+    _party?.removeListener(_onPartyChanged);
+    _partyToastSub?.cancel();
+    _partyReactionSub?.cancel();
+    _partyWaitTicker?.cancel();
     _themeController?.removeListener(_onThemeChanged);
     _prefsListened?.removeListener(_onPrefsChanged);
     if (PlatformDetection.isIOS) {
@@ -1689,7 +2025,12 @@ class _AppleTvPlayerHostScreenState extends State<AppleTvPlayerHostScreen> {
     try {
       final manager = GetIt.instance<PlaybackManager>();
       if (!manager.playbackDeferredToExternalPlayer) {
-        manager.stop(userInitiated: true);
+        if (_finishedExitItem != null &&
+            identical(manager.queueService.currentItem, _finishedExitItem)) {
+          manager.stopAsFinished();
+        } else {
+          manager.stop(userInitiated: true);
+        }
       }
     } catch (_) {}
     super.dispose();
@@ -1800,10 +2141,11 @@ class _HostPromptCommands implements AppleTvPromptCommands {
   // The next item, not the next chapter, even when the card came up during
   // one.
   Future<void> advanceNext() =>
-      _host._manager?.nextInQueue() ?? Future<void>.value();
+      _host._manager?.nextInQueueAsFinished() ?? Future<void>.value();
 
   @override
-  Future<void> exitPlayback() async => _host._handleExit();
+  Future<void> exitPlayback({bool finished = false}) async =>
+      _host._handleExit(finished: finished);
 
   @override
   void setSuppressAutoNext(bool value) {

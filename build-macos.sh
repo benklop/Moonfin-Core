@@ -137,9 +137,9 @@ fi
 
 echo "Preparing Flutter macOS generated files..."
 if [ "$BUILD_APPSTORE_PKG" = "1" ]; then
-  flutter build macos --release --dart-define=DISTRIBUTION_CHANNEL=macos_pkg
+  flutter build macos --release --config-only --dart-define=DISTRIBUTION_CHANNEL=macos_pkg
 else
-  flutter build macos --release --dart-define=DISTRIBUTION_CHANNEL=macos_dmg
+  flutter build macos --release --config-only --dart-define=DISTRIBUTION_CHANNEL=macos_dmg
 fi
 
 echo "Cleaning previous App Store outputs..."
@@ -264,7 +264,7 @@ if [ "$BUILD_DMG_GITHUB" = "1" ]; then
     DMG_ARCHIVE_PATH="$REPO_ROOT/build/macos/dmg/${APP_NAME}.xcarchive"
     rm -rf "$DMG_ARCHIVE_PATH"
     mkdir -p "$(dirname "$DMG_ARCHIVE_PATH")"
-    flutter build macos --release --dart-define=DISTRIBUTION_CHANNEL=macos_dmg
+    flutter build macos --release --config-only --dart-define=DISTRIBUTION_CHANNEL=macos_dmg
     DMG_ARCHIVE_CMD=(
       xcodebuild
       -workspace "$WORKSPACE"
@@ -302,7 +302,9 @@ if [ "$BUILD_DMG_GITHUB" = "1" ]; then
     find "$STAGING_DIR/${APP_NAME}.app" -type f \( -name '*.dylib' -o -name '*.framework' -o -perm +111 \) -print0 | while IFS= read -r -d '' file; do
       codesign --force --timestamp --options runtime --sign "$APP_SIGN_ID" "$file" 2>/dev/null || true
     done
-    codesign --force --deep --timestamp --options runtime --sign "$APP_SIGN_ID" "$STAGING_DIR/${APP_NAME}.app"
+    codesign --force --deep --timestamp --options runtime \
+      --entitlements "$REPO_ROOT/macos/Runner/DeveloperID.entitlements" \
+      --sign "$APP_SIGN_ID" "$STAGING_DIR/${APP_NAME}.app"
   fi
 
   DMG_SIZE_MB=$(( $(du -sk "$STAGING_DIR" | awk '{print $1}') / 1024 + 100 ))

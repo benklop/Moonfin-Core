@@ -4,6 +4,7 @@ import 'package:moonfin/auth/models/user.dart';
 import 'package:moonfin/auth/repositories/server_repository.dart';
 import 'package:moonfin/auth/repositories/session_repository.dart';
 import 'package:moonfin/auth/repositories/user_repository.dart';
+import 'package:moonfin/auth/services/silo_token_storage.dart';
 import 'package:moonfin/auth/store/authentication_preferences.dart';
 import 'package:moonfin/auth/store/authentication_store.dart';
 import 'package:moonfin/auth/store/credential_store.dart';
@@ -86,7 +87,24 @@ class _Servers extends Fake implements ServerRepository {
   final Server server;
 
   @override
-  Server? getServer(String id) => server;
+  Server? getServer(String id) => id == server.id ? server : null;
+
+  @override
+  Future<Server> withCheckedType(Server server) async => server;
+
+  /// Whether the store still held the account's login when deleteServer
+  /// ran. The removal reads the logins it ends before that.
+  final deleted = <(String, bool)>[];
+  AuthenticationStore? store;
+
+  @override
+  Future<void> deleteServer(String serverId) async {
+    deleted.add((serverId, store?.getSiloTokens(serverId, '9') != null));
+  }
+
+  @override
+  Future<void> whileTrusted(Server server, Future<void> Function() work) =>
+      work();
 }
 
 class _Users extends Fake implements UserRepository {
@@ -136,6 +154,7 @@ void main() {
   late AuthenticationStore store;
   late _Factory factory;
   late SessionRepository repo;
+  late _Servers servers;
 
   setUp(() async {
     SharedPreferences.setMockInitialValues({});
@@ -148,7 +167,7 @@ void main() {
       _Credentials(),
       factory,
       _Socket(),
-      _Servers(_server),
+      servers = _Servers(_server)..store = store,
       _Users(),
       _PluginSync(),
     );
@@ -165,13 +184,30 @@ void main() {
     expect(repo.activeUserId, isNull);
   });
 
+  test('signing out of a profile whose PIN is asked every time locks it',
+      () async {
+    await store.putServer(_server);
+    await store.putSiloTokens('s1', '9', _pair);
+    await store.putUser(_profile('teen', pin: true));
+    await store.putUser(_profile('kid', pin: true));
+    final storage = SiloTokenStorage(store);
+    final teen = store.getUser('s1', 'teen')!;
+    await storage.saveProfileToken(teen, 'pvt_teen', remember: false);
+    repo.setActiveSessionForTest('s1', 'teen');
+
+    await repo.destroyCurrentSession();
+
+    expect(storage.needsPin(teen), isTrue);
+    expect(storage.remembersPin(teen), isFalse);
+  });
+
   group('signing out', () {
     test('one profile: it stays listed with its siblings, and the login '
         'stays', () async {
       await store.putUser(_profile('brady'));
       await store.putUser(_profile('kid'));
       repo.setActiveSessionForTest('s1', 'brady');
-      expect(repo.activeUserHasSiloSiblings, isTrue);
+      expect(repo.activeSiloSiblingCount, 1);
 
       await repo.destroyCurrentSession();
 
@@ -183,7 +219,7 @@ void main() {
     test('the last profile ends the login', () async {
       await store.putUser(_profile('brady'));
       repo.setActiveSessionForTest('s1', 'brady');
-      expect(repo.activeUserHasSiloSiblings, isFalse);
+      expect(repo.activeSiloSiblingCount, 0);
 
       await repo.destroyCurrentSession();
 
@@ -213,10 +249,45 @@ void main() {
       await store.putUser(_profile('other', account: '10'));
       repo.setActiveSessionForTest('s1', 'brady');
 
-      expect(repo.activeUserHasSiloSiblings, isFalse);
+      expect(repo.activeSiloSiblingCount, 0);
       await repo.destroyCurrentSession();
 
       expect(factory.client.authApiFake.logouts, 1);
+    });
+
+    test('removing the signed-in server signs out of it, then removes it',
+        () async {
+      await store.putUser(_profile('brady'));
+      repo.setActiveSessionForTest('s1', 'brady');
+
+      await repo.removeServer('s1');
+
+      expect(repo.activeServerId, isNull);
+      expect(factory.client.authApiFake.logouts, 1);
+      // The sign-out ended this login, so the removal has none left to end.
+      expect(servers.deleted, [('s1', false)]);
+    });
+
+    test('removing the signed-in server keeps a sibling profile\'s login '
+        'out of the sign-out', () async {
+      await store.putUser(_profile('brady'));
+      await store.putUser(_profile('kid'));
+      repo.setActiveSessionForTest('s1', 'brady');
+
+      await repo.removeServer('s1');
+
+      expect(repo.activeServerId, isNull);
+      expect(factory.client.authApiFake.logouts, 0);
+      expect(servers.deleted, [('s1', true)]);
+    });
+
+    test('removing another server keeps the session', () async {
+      repo.setActiveSessionForTest('s1', 'brady');
+
+      await repo.removeServer('s2');
+
+      expect(repo.activeServerId, 's1');
+      expect(servers.deleted.map((d) => d.$1), ['s2']);
     });
   });
 }

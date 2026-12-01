@@ -1,3 +1,4 @@
+import '../media_server_client.dart';
 import '../models/server_type.dart';
 
 /// What Moonfin can do with a given server.
@@ -18,6 +19,7 @@ class FeatureDetector {
   bool get _isEmby => serverType == ServerType.emby;
   bool get _isSilo => serverType == ServerType.silo;
   bool get _isPlex => serverType == ServerType.plex;
+  bool get _isAbs => serverType == ServerType.audiobookshelf;
 
   bool get supportsSyncPlay => _isJellyfin;
   /// Sprite-sheet seek previews (Jellyfin's `Trickplay`). Silo's are read
@@ -49,7 +51,8 @@ class FeatureDetector {
   /// Seerr requests and discovery. Moonfin reaches Seerr through the Moonfin
   /// plugin's proxy (`/Moonfin/Seerr/*`) on Jellyfin and Emby. On Silo the
   /// same screens use Silo's own requests (`/api/v2/requests`).
-  bool get supportsJellyseerr => true;
+  /// Audiobookshelf has no route to Seerr.
+  bool get supportsJellyseerr => !_isAbs;
 
   /// A version that doesn't parse counts as recent enough, since the
   /// alternative is hiding a feature on every server that reports something
@@ -63,8 +66,8 @@ class FeatureDetector {
         (serverMajor == major && serverMinor >= minor);
   }
 
-  /// Live TV, DVR and the guide. Silo has none of these by design.
-  bool get supportsLiveTv => !_isSilo;
+  /// Live TV, DVR and the guide. Silo and Audiobookshelf have none.
+  bool get supportsLiveTv => !_isSilo && !_isAbs;
 
   /// Music libraries, artists, albums and lyrics. Silo has no music.
   bool get supportsMusic => !_isSilo;
@@ -72,8 +75,8 @@ class FeatureDetector {
   /// Playlists. Silo has none. Its personal collections are the nearest thing.
   bool get supportsPlaylists => !_isSilo;
 
-  /// Instant mix. Silo has no equivalent.
-  bool get supportsInstantMix => !_isSilo;
+  /// Instant mix. Silo and Audiobookshelf have no equivalent.
+  bool get supportsInstantMix => !_isSilo && !_isAbs;
 
   /// Moonfin's admin panel, which speaks the Jellyfin and Emby admin APIs.
   /// Silo is administered from its own web app.
@@ -87,14 +90,17 @@ class FeatureDetector {
       _isJellyfin || _isEmby || _isSilo || _isPlex;
 
   /// The rest of the Moonfin plugin's routes (`/Moonfin/*` at the server
-  /// root: Seerr proxy, games, anime markers, custom rows, bookmarks...),
-  /// which only the Jellyfin and Emby plugins have.
+  /// root: bookmarks, personal ratings...), which only the Jellyfin and Emby
+  /// plugins have.
   bool get supportsFullMoonfinPlugin => _isJellyfin || _isEmby;
+
+  /// Moonbase's retro games, which Moonbase for Plex serves too.
+  bool get supportsRetroGames => supportsFullMoonfinPlugin || _isPlex;
 
   /// Remote control: listing the account's other sessions and sending them
   /// play, pause and navigation commands (the Jellyfin/Emby Sessions API).
   /// Silo has no equivalent, and its Watch Together is a separate protocol.
-  bool get supportsRemoteControl => !_isSilo;
+  bool get supportsRemoteControl => !_isSilo && !_isAbs;
 
   /// Hiding a library from the Latest rows (`UserConfiguration`'s
   /// `LatestItemsExcludes`, "Show in Latest Media" in the library settings).
@@ -102,4 +108,82 @@ class FeatureDetector {
   /// wouldn't stick there. Every Silo library gets a Latest row.
   bool get supportsLatestItemsExcludes => !_isSilo;
 
+  /// Personal likes and dislikes. Plex has none, and its own rating already
+  /// stands in for favorites. Audiobookshelf has no ratings at all.
+  bool get supportsPersonalRatings => !_isPlex && !_isAbs;
+
+  /// Personal ratings finer than one point out of ten. Silo saves whole
+  /// ratings only.
+  bool get supportsFractionalRatings => _isJellyfin || _isEmby;
+
+  /// Favoriting people. Plex can only favorite media, and Silo keeps no
+  /// person favorites.
+  bool get supportsPersonFavorites => !_isPlex && !_isSilo;
+
+  /// Trailer links on items. Plex keeps none, so a trailer is searched for on
+  /// YouTube instead.
+  bool get supportsRemoteTrailers => !_isPlex;
+
+  /// Downloading a transcoded copy. Plex's transcoder makes streams rather
+  /// than files, so Plex only downloads originals.
+  bool get supportsTranscodedDownloads => !_isPlex && !_isAbs;
+
+  /// The 4K filter in the library picker. Emby's items query takes no 4K
+  /// flag. Silo filters 4K by resolution.
+  bool get supportsUhdFilter => !_isEmby;
+
+  /// The series status, likes, 3D, extras and disc source filters in the
+  /// library picker. Plex and Audiobookshelf keep none of these.
+  bool get supportsExtraLibraryFilters => !_isPlex && !_isAbs;
+
+  /// The unreleased series filter in the library picker. Emby's series
+  /// status holds only continuing and ended.
+  bool get supportsUnreleasedSeriesFilter => _isJellyfin;
+
+  /// The guide's sports, news and kids filters. Plex programs never carry
+  /// those flags, so the filters would always come up empty there.
+  bool get supportsGuideCategoryFilters => !_isPlex;
+
+  /// Whether adding to or removing from a collection needs the user's
+  /// collection permission (or admin). Jellyfin gates it, and Audiobookshelf
+  /// needs its update permission.
+  bool get collectionsNeedPermission => _isJellyfin || _isAbs;
+
+  /// The achievements plugin, which is Jellyfin-only.
+  bool get supportsAchievements => _isJellyfin;
+
+  /// Moonbase's server-sent settings stream. Emby sends plugin events over
+  /// the session websocket, and Moonbase for Silo can't stream.
+  bool get supportsPluginSettingsStream => _isJellyfin || _isPlex;
+
+  /// Phone pushes from Moonbase. Moonbase for Silo sends none.
+  bool get supportsPushNotifications => _isJellyfin || _isEmby || _isPlex;
+
+  /// Installing Moonbase from the app, through the admin plugins API.
+  bool get supportsMoonbaseInstall => _isJellyfin;
+
+  /// Reading whether the server may encode HEVC (Jellyfin's `encoding`
+  /// configuration).
+  bool get supportsHevcEncodingSetting => _isJellyfin;
+
+  /// Measuring bandwidth against the server for auto bitrate. Silo has no
+  /// bandwidth test route, and its playback start applies the server's own
+  /// policy to the client's bandwidth.
+  bool get supportsBandwidthTest => !_isSilo && !_isAbs;
+
+  /// Reporting reading progress inside an EPUB to the server.
+  bool get supportsBookProgressReports => _isJellyfin || _isAbs;
+}
+
+extension ServerTypeFeatures on ServerType {
+  /// What Moonfin can do with a server of this type. The version isn't known
+  /// here, so version-gated flags count it as recent enough. Build a
+  /// [FeatureDetector] with the server's version for those.
+  FeatureDetector get features =>
+      FeatureDetector(serverType: this, serverVersion: '');
+}
+
+extension MediaServerClientFeatures on MediaServerClient {
+  /// [ServerTypeFeatures.features] for this client's server.
+  FeatureDetector get features => serverType.features;
 }

@@ -47,6 +47,9 @@ class SiloSeerrHttpClient extends SeerrHttpClient {
   bool? _admin;
   int? _userId;
 
+  /// Older Silo servers leave this out of the request status.
+  bool _removeFailedSupported = false;
+
   final Random _random = Random();
 
   /// Pages skipped at the start of a row on this visit, by row key, so the
@@ -141,6 +144,16 @@ class SiloSeerrHttpClient extends SeerrHttpClient {
 
   int get _me => _userId ?? 0;
 
+  /// Silo removes a request only when it failed with nothing delivered. It also
+  /// needs the owner or an admin, and these lists only hold the viewer's own
+  /// requests unless they're an admin.
+  bool _removable(Map r) {
+    if (!_removeFailedSupported || r['outcome'] != 'failed') return false;
+    final targets = r['targets'];
+    return !(targets is List &&
+        targets.any((t) => t is Map && t['status'] == 'completed'));
+  }
+
   // Silo's requests name their requester by account id only.
   String? _myName;
   final Map<int, String> _accountNames = {};
@@ -197,6 +210,7 @@ class SiloSeerrHttpClient extends SeerrHttpClient {
   @override
   Future<MoonfinStatusResponse> getMoonfinStatus() async {
     final status = await _get('/requests/status');
+    _removeFailedSupported = status['remove_failed_supported'] == true;
     final enabled = status['requests_enabled'] == true;
     final allowed = status['allowed'] != false;
     final user = enabled ? await getCurrentUser() : null;
@@ -285,14 +299,19 @@ class SiloSeerrHttpClient extends SeerrHttpClient {
     };
   }
 
+  /// A fulfilled request counts only while the title is still there: a
+  /// partly available one stays partial, and one whose files are gone
+  /// (`missing`) can be requested again.
   static int _mediaStatusOf(Object? availability, String? state) {
     if (availability == 'available') return _mediaAvailable;
     return switch (state) {
       'pending' => _mediaPending,
       'approved' || 'processing' => _mediaProcessing,
       'partially_available' => _mediaPartial,
+      'available' when availability == 'partial' => _mediaPartial,
+      'available' when availability == 'missing' => _mediaUnknown,
       'available' => _mediaAvailable,
-      _ => _mediaUnknown,
+      _ => availability == 'partial' ? _mediaPartial : _mediaUnknown,
     };
   }
 
@@ -423,8 +442,13 @@ class SiloSeerrHttpClient extends SeerrHttpClient {
   Future<Map<String, dynamic>> getUpcomingTv({int page = 1}) =>
       _section('on_air_series', page);
 
-  /// Titles already in the library are left out: search lists them under
-  /// the library's own results, and opening one here led back there anyway.
+  /// Silo's web app asks nothing for a single character.
+  @override
+  int get minSearchQueryLength => 2;
+
+  /// Titles fully in the library are left out, as Silo's web app does:
+  /// search lists them under the library's own results. A partly available
+  /// series stays, so its missing seasons can be requested.
   @override
   Future<Map<String, dynamic>> search(
     String query, {
@@ -443,7 +467,10 @@ class SiloSeerrHttpClient extends SeerrHttpClient {
       if (results is List)
         'results': [
           for (final r in results.whereType<Map>())
-            if (r['library_content_id'] == null) r,
+            if (r['availability'] == null
+                ? r['library_content_id'] == null
+                : r['availability'] != 'available')
+              r,
         ],
     });
   }
@@ -663,7 +690,7 @@ class SiloSeerrHttpClient extends SeerrHttpClient {
       'cast': [
         for (final c in cast.whereType<Map>())
           {
-            'id': _nameId('${c['name']}'),
+            'id': _personId('${c['name'] ?? ''}', c['profile_path']),
             'name': '${c['name'] ?? ''}',
             'character': c['character'],
             'profilePath': c['profile_path'],
@@ -673,19 +700,147 @@ class SiloSeerrHttpClient extends SeerrHttpClient {
       'crew': [
         if (director is String && director.isNotEmpty)
           {
-            'id': _nameId(director),
+            'id': _personId(director),
             'name': director,
             'job': 'Director',
             'department': 'Directing',
           },
         for (final name in creators.whereType<String>())
           {
-            'id': _nameId(name),
+            'id': _personId(name),
             'name': name,
             'job': 'Creator',
             'department': 'Writing',
           },
       ],
+    };
+  }
+
+  // People. Silo's request cast has no person ids, so a cast member is known
+  // by name. The person Silo's library has by that exact name gives the
+  // biography and the titles; anyone else shows with their name and photo.
+
+  final Map<int, ({String name, String? profilePath})> _people = {};
+  final Map<String, Future<String?>> _libraryPeople = {};
+
+  int _personId(String name, [Object? profilePath]) {
+    final id = _nameId(name);
+    _people[id] = (
+      name: name,
+      profilePath: profilePath is String
+          ? profilePath
+          : _people[id]?.profilePath,
+    );
+    return id;
+  }
+
+  /// The library person for a cast member's [personId], or null. Only a find
+  /// is remembered, so a search that was down or a person added since is
+  /// asked about again.
+  Future<String?> _libraryIdFor(int personId) {
+    final name = _people[personId]?.name ?? '';
+    if (name.isEmpty) return Future.value();
+    final key = name.toLowerCase();
+    return _libraryPeople[key] ??= () async {
+      String? found;
+      try {
+        final page = await _silo.itemsApi.getPersons(
+          searchTerm: name,
+          limit: 10,
+        );
+        final items = page['Items'] is List ? page['Items'] as List : [];
+        for (final person in items.whereType<Map>()) {
+          if ('${person['Name'] ?? ''}'.toLowerCase() == key) {
+            found = person['Id'] as String?;
+            break;
+          }
+        }
+      } catch (_) {}
+      if (found == null) _libraryPeople.remove(key);
+      return found;
+    }();
+  }
+
+  static String? _dateOnly(Object? date) =>
+      date is String && date.length >= 10 ? date.substring(0, 10) : null;
+
+  @override
+  Future<Map<String, dynamic>> getPersonDetails(int personId) async {
+    final known = _people[personId];
+    final details = <String, dynamic>{
+      'id': personId,
+      'name': known?.name ?? '',
+      'profilePath': known?.profilePath,
+    };
+    final libraryId = await _libraryIdFor(personId);
+    if (libraryId == null) return details;
+    final Map<String, dynamic> person;
+    try {
+      person = await _silo.itemsApi.getPerson(libraryId);
+    } catch (_) {
+      return details;
+    }
+    final places = person['ProductionLocations'];
+    return {
+      ...details,
+      'biography': person['Overview'],
+      'birthday': _dateOnly(person['PremiereDate']),
+      'deathday': _dateOnly(person['EndDate']),
+      'placeOfBirth': places is List && places.isNotEmpty ? places.first : null,
+    };
+  }
+
+  @override
+  Future<Map<String, dynamic>> getPersonCombinedCredits(int personId) async {
+    const none = {'cast': <Object>[], 'crew': <Object>[]};
+    final libraryId = await _libraryIdFor(personId);
+    if (libraryId == null) return none;
+    final Map<String, dynamic> page;
+    try {
+      page = await _silo.itemsApi.getItems(
+        personIds: [libraryId],
+        includeItemTypes: const ['Movie', 'Series'],
+        recursive: true,
+        limit: 100,
+      );
+    } catch (_) {
+      return none;
+    }
+    final items = page['Items'] is List ? page['Items'] as List : [];
+    return {
+      'cast': [
+        for (final item in items.whereType<Map>()) ?_libraryCredit(item),
+      ],
+      'crew': <Object>[],
+    };
+  }
+
+  /// A library title as a Seerr credit, keyed by its TMDB id so it opens the
+  /// same request page. Its poster is the library's own.
+  Map<String, dynamic>? _libraryCredit(Map item) {
+    final providers = item['ProviderIds'];
+    final tmdb = int.tryParse(
+      providers is Map ? '${providers['Tmdb'] ?? ''}' : '',
+    );
+    final id = item['Id'];
+    if (tmdb == null || id is! String) return null;
+    final series = item['Type'] == 'Series';
+    final day = _dateOnly(item['PremiereDate']);
+    final poster = _silo.imageApi.getPrimaryImageUrl(id, maxWidth: 300);
+    return {
+      'id': tmdb,
+      'mediaType': series ? 'tv' : 'movie',
+      if (series) 'name': item['Name'] else 'title': item['Name'],
+      if (series) 'firstAirDate': day else 'releaseDate': day,
+      'overview': item['Overview'],
+      if (poster.isNotEmpty) 'posterPath': poster,
+      'mediaInfo': {
+        'id': tmdb,
+        'tmdbId': tmdb,
+        'status': _mediaStatusOf('available', null),
+        'jellyfinMediaId': id,
+        'requests': <Object>[],
+      },
     };
   }
 
@@ -696,6 +851,7 @@ class SiloSeerrHttpClient extends SeerrHttpClient {
     'backdropPath': d['backdrop_path'],
     'overview': d['overview'],
     'status': d['status'],
+    'contentRating': d['content_rating'],
     'voteAverage': d['vote_average'],
     'voteCount': d['vote_count'],
     'genres': [
@@ -804,6 +960,7 @@ class SiloSeerrHttpClient extends SeerrHttpClient {
       'updatedAt': updatedAt,
       'type': type,
       'is4k': false,
+      'canRemove': _removable(r),
       'media': {
         'id': r['tmdb_id'],
         'mediaType': type,
@@ -953,6 +1110,7 @@ class SiloSeerrHttpClient extends SeerrHttpClient {
     int? profileId,
     String? rootFolder,
     int? serverId,
+    int? tvdbId,
   }) async {
     final d = await _detail(mediaType, mediaId);
     final year = d['year'];
@@ -986,6 +1144,17 @@ class SiloSeerrHttpClient extends SeerrHttpClient {
     await _mutate(() => _dio.post<dynamic>('$_api/requests/$id/cancel', data: {}));
   }
 
+  /// A 404 means the request is already gone, which is what was asked for.
+  @override
+  Future<void> removeFailedRequest(int requestId) async {
+    final id = Uri.encodeComponent(_requestId(requestId));
+    try {
+      await _mutate(() => _dio.delete<dynamic>('$_api/requests/$id'));
+    } on DioException catch (e) {
+      if (e.response?.statusCode != 404) rethrow;
+    }
+  }
+
   Future<void> _adminAction(int requestId, String action) async {
     final id = Uri.encodeComponent(_requestId(requestId));
     await _mutate(
@@ -1011,11 +1180,14 @@ class SiloSeerrHttpClient extends SeerrHttpClient {
     final items = body['items'] is List ? body['items'] as List : [];
     final results = [
       for (final t in items.whereType<Map>())
-        _discoverItem({
-          ...t,
-          'availability': 'missing',
-          'release_date': t['release_date'],
-        }),
+        {
+          ..._discoverItem({
+            ...t,
+            'availability': 'missing',
+            'release_date': t['release_date'],
+          }),
+          'contentRating': t['content_rating'],
+        },
     ];
     return {
       'page': 1,
@@ -1075,6 +1247,13 @@ class SiloSeerrHttpClient extends SeerrHttpClient {
 
   @override
   Future<List<dynamic>> getSonarrServers() async => const [];
+
+  /// Silo adds series itself, so there is no Sonarr match to pick. Throwing
+  /// rather than answering empty keeps the request sheet from reading it as a
+  /// series that has no match.
+  @override
+  Future<List<dynamic>> lookupSonarrSeries(int tmdbId) async =>
+      throw UnsupportedError('Silo has no Sonarr lookup');
 
   @override
   Future<List<dynamic>> getRadarrSettings() async => const [];
@@ -1222,6 +1401,7 @@ class SiloSeerrHttpClient extends SeerrHttpClient {
     required String username,
     required String password,
     String authType = 'jellyfin',
+    String? authToken,
   }) async {
     final status = await getMoonfinStatus();
     return MoonfinLoginResponse(
@@ -1233,11 +1413,11 @@ class SiloSeerrHttpClient extends SeerrHttpClient {
   }
 
   @override
-  Future<MoonfinQuickConnectResult> moonfinQuickConnectLogin({
+  Future<MoonfinSsoResult> moonfinQuickConnectLogin({
     String? username,
   }) async {
     final status = await getMoonfinStatus();
-    return MoonfinQuickConnectResult(
+    return MoonfinSsoResult(
       success: status.authenticated,
       seerrUserId: status.seerrUserId,
       displayName: status.displayName,

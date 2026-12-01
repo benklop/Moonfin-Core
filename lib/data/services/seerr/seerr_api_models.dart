@@ -50,6 +50,9 @@ class SeerrRequest {
   final bool is4k;
   final List<SeerrSeasonRequest>? seasons;
 
+  /// A failed Silo request with nothing delivered, which the viewer may delete.
+  final bool canRemove;
+
   const SeerrRequest({
     required this.id,
     required this.status,
@@ -63,6 +66,7 @@ class SeerrRequest {
     this.externalId,
     this.is4k = false,
     this.seasons,
+    this.canRemove = false,
   });
 
   factory SeerrRequest.fromJson(Map<String, dynamic> json) =>
@@ -167,8 +171,8 @@ class SeerrMedia {
 }
 
 /// One Radarr/Sonarr queue entry, reported by Seerr while a request downloads.
-/// Only what the progress bars need: the byte counts, and the download id to
-/// count a season pack once.
+/// Only what the progress bars need: the byte counts, the download id to
+/// count a season pack once, and the queue status and time left.
 @JsonSerializable()
 class SeerrDownloadingItem {
   final int? size;
@@ -179,7 +183,22 @@ class SeerrDownloadingItem {
   /// back by a delay profile, which is not downloading yet.
   final String? downloadId;
 
-  const SeerrDownloadingItem({this.size, this.sizeLeft, this.downloadId});
+  /// The queue status as Radarr/Sonarr report it, such as "downloading",
+  /// "warning" for a stalled torrent, "paused" or "completed". Older Sonarr
+  /// capitalises it.
+  final String? status;
+
+  /// Time left as a .NET TimeSpan, "hh:mm:ss" or "d.hh:mm:ss". Missing when
+  /// the client can't estimate it, such as for a torrent with no peers.
+  final String? timeLeft;
+
+  const SeerrDownloadingItem({
+    this.size,
+    this.sizeLeft,
+    this.downloadId,
+    this.status,
+    this.timeLeft,
+  });
 
   factory SeerrDownloadingItem.fromJson(Map<String, dynamic> json) =>
       _$SeerrDownloadingItemFromJson(json);
@@ -212,6 +231,8 @@ class SeerrUser {
   final int? permissions;
   @JsonKey(readValue: _readUserSetting)
   final String? streamingRegion;
+  @JsonKey(readValue: _readUserSetting)
+  final String? discoverRegion;
 
   const SeerrUser({
     required this.id,
@@ -222,6 +243,7 @@ class SeerrUser {
     this.apiKey,
     this.permissions,
     this.streamingRegion,
+    this.discoverRegion,
   });
 
   String get bestName => displayName ?? username ?? email ?? 'Unknown';
@@ -338,6 +360,9 @@ class SeerrDiscoverItem {
   final int? voteCount;
   final double? popularity;
   final bool adult;
+
+  /// The US age rating. Only Silo's watchlist carries one.
+  final String? contentRating;
   final SeerrMediaInfo? mediaInfo;
   final String? character;
   final String? job;
@@ -361,6 +386,7 @@ class SeerrDiscoverItem {
     this.voteCount,
     this.popularity,
     this.adult = false,
+    this.contentRating,
     this.mediaInfo,
     this.character,
     this.job,
@@ -392,6 +418,10 @@ class SeerrMovieDetails {
   final String? releaseDate;
   final String? status;
   final int? runtime;
+
+  /// The US age rating. Only Silo's detail carries one.
+  final String? contentRating;
+  final SeerrMovieReleases? releases;
   final int? budget;
   final int? revenue;
   final double? voteAverage;
@@ -417,6 +447,8 @@ class SeerrMovieDetails {
     this.releaseDate,
     this.status,
     this.runtime,
+    this.contentRating,
+    this.releases,
     this.budget,
     this.revenue,
     this.voteAverage,
@@ -453,6 +485,10 @@ class SeerrTvDetails {
   final String? status;
   final int? numberOfSeasons;
   final int? numberOfEpisodes;
+
+  /// The US age rating. Only Silo's detail carries one.
+  final String? contentRating;
+  final SeerrContentRatings? contentRatings;
   final double? voteAverage;
   final int? voteCount;
   final double? popularity;
@@ -480,6 +516,8 @@ class SeerrTvDetails {
     this.status,
     this.numberOfSeasons,
     this.numberOfEpisodes,
+    this.contentRating,
+    this.contentRatings,
     this.voteAverage,
     this.voteCount,
     this.popularity,
@@ -500,6 +538,73 @@ class SeerrTvDetails {
       _$SeerrTvDetailsFromJson(json);
 
   Map<String, dynamic> toJson() => _$SeerrTvDetailsToJson(this);
+}
+
+/// Movie certifications are nested by country, then by release. Seerr keeps
+/// TMDB's snake_case keys inside these objects.
+@JsonSerializable()
+class SeerrMovieReleases {
+  final List<SeerrReleaseRegion> results;
+
+  const SeerrMovieReleases({this.results = const []});
+
+  factory SeerrMovieReleases.fromJson(Map<String, dynamic> json) =>
+      _$SeerrMovieReleasesFromJson(json);
+
+  Map<String, dynamic> toJson() => _$SeerrMovieReleasesToJson(this);
+}
+
+@JsonSerializable()
+class SeerrReleaseRegion {
+  @JsonKey(name: 'iso_3166_1')
+  final String region;
+  @JsonKey(name: 'release_dates')
+  final List<SeerrReleaseCertification> releaseDates;
+
+  const SeerrReleaseRegion({required this.region, this.releaseDates = const []});
+
+  factory SeerrReleaseRegion.fromJson(Map<String, dynamic> json) =>
+      _$SeerrReleaseRegionFromJson(json);
+
+  Map<String, dynamic> toJson() => _$SeerrReleaseRegionToJson(this);
+}
+
+@JsonSerializable()
+class SeerrReleaseCertification {
+  final String? certification;
+
+  const SeerrReleaseCertification({this.certification});
+
+  factory SeerrReleaseCertification.fromJson(Map<String, dynamic> json) =>
+      _$SeerrReleaseCertificationFromJson(json);
+
+  Map<String, dynamic> toJson() => _$SeerrReleaseCertificationToJson(this);
+}
+
+@JsonSerializable()
+class SeerrContentRatings {
+  final List<SeerrContentRating> results;
+
+  const SeerrContentRatings({this.results = const []});
+
+  factory SeerrContentRatings.fromJson(Map<String, dynamic> json) =>
+      _$SeerrContentRatingsFromJson(json);
+
+  Map<String, dynamic> toJson() => _$SeerrContentRatingsToJson(this);
+}
+
+@JsonSerializable()
+class SeerrContentRating {
+  @JsonKey(name: 'iso_3166_1')
+  final String region;
+  final String? rating;
+
+  const SeerrContentRating({required this.region, this.rating});
+
+  factory SeerrContentRating.fromJson(Map<String, dynamic> json) =>
+      _$SeerrContentRatingFromJson(json);
+
+  Map<String, dynamic> toJson() => _$SeerrContentRatingToJson(this);
 }
 
 @JsonSerializable()
@@ -1185,6 +1290,31 @@ class SeerrLanguageProfile {
   Map<String, dynamic> toJson() => _$SeerrLanguageProfileToJson(this);
 }
 
+/// One series Sonarr offers for a TMDB id, from Seerr's
+/// `service/sonarr/lookup`. Seerr's own request modal lists these when TMDB
+/// has no TVDB id for a series, because Sonarr can't add a series without one.
+@JsonSerializable()
+class SeerrSonarrSeries {
+  final int tvdbId;
+  final String title;
+  final int? year;
+  final String? overview;
+  final String? remotePoster;
+
+  const SeerrSonarrSeries({
+    required this.tvdbId,
+    required this.title,
+    this.year,
+    this.overview,
+    this.remotePoster,
+  });
+
+  factory SeerrSonarrSeries.fromJson(Map<String, dynamic> json) =>
+      _$SeerrSonarrSeriesFromJson(json);
+
+  Map<String, dynamic> toJson() => _$SeerrSonarrSeriesToJson(this);
+}
+
 @JsonSerializable()
 class SeerrSeason {
   final int? id;
@@ -1192,6 +1322,7 @@ class SeerrSeason {
   final int? episodeCount;
   final String? name;
   final String? airDate;
+  final String? posterPath;
 
   const SeerrSeason({
     this.id,
@@ -1199,6 +1330,7 @@ class SeerrSeason {
     this.episodeCount,
     this.name,
     this.airDate,
+    this.posterPath,
   });
 
   factory SeerrSeason.fromJson(Map<String, dynamic> json) =>

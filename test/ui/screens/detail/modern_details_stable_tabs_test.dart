@@ -127,6 +127,7 @@ void main() {
     when(() => vm.features).thenReturn([]);
     when(() => vm.seerr).thenReturn(null);
     when(() => vm.state).thenReturn(ItemDetailState.ready);
+    when(() => vm.isCardCopy).thenReturn(false);
     when(() => vm.error).thenReturn(null);
     when(() => vm.effectiveSeasonId).thenReturn(null);
     when(() => vm.selectedAudioIndex).thenReturn(null);
@@ -148,6 +149,7 @@ void main() {
     when(() => vm.filmographySeries).thenReturn([]);
     when(() => vm.supportsNumericUserRatings).thenReturn(false);
     when(() => vm.supportsPersonalRating).thenReturn(true);
+    when(() => vm.actionsSettled).thenReturn(true);
     when(() => vm.searchesYouTubeForTrailer).thenReturn(false);
     when(() => vm.isRatingMutationInProgress).thenReturn(false);
     when(() => vm.contextSeasonId).thenReturn(null);

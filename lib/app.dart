@@ -10,6 +10,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_tvos/flutter_tvos.dart'
     show TvRemoteController, TvRemoteConfig, FlutterTvosPlatform;
 import 'package:get_it/get_it.dart';
+import 'package:server_core/server_core.dart';
 import 'package:go_router/go_router.dart';
 import 'package:playback_core/playback_core.dart';
 import 'package:window_manager/window_manager.dart';
@@ -32,6 +33,7 @@ import 'data/services/topshelf_service.dart';
 import 'data/services/watch_next_service.dart';
 import 'di/providers.dart';
 import 'l10n/app_localizations.dart';
+import 'l10n/current_app_localizations.dart';
 import 'preference/preference_constants.dart' show GlassSettledQuality;
 import 'preference/user_preferences.dart';
 import 'syncplay/syncplay_manager.dart';
@@ -47,7 +49,11 @@ import 'ui/widgets/cast_mini_player.dart';
 import 'ui/widgets/video_mini_player.dart';
 import 'ui/screens/settings/achievements_screen.dart';
 import 'ui/widgets/floating_notification.dart';
+import 'ui/screens/watch_party/silo_watch_party_screen.dart';
+import 'watch_party/moonbase_watch_party_api.dart';
+import 'watch_party/watch_party_rooms_service.dart';
 import 'ui/widgets/offline_banner.dart';
+import 'ui/widgets/playback/playback_tab_title.dart';
 import 'ui/widgets/times_up_gate.dart';
 import 'ui/widgets/settings/settings_panel.dart';
 import 'ui/widgets/server_messages_dialog.dart';
@@ -247,21 +253,8 @@ class _MoonfinAppState extends State<MoonfinApp> {
               localizationsDelegates: AppLocalizations.localizationsDelegates,
               supportedLocales: AppLocalizations.supportedLocales,
               locale: _lastResolvedLocale,
-              localeResolutionCallback: (locale, supportedLocales) {
-                // Prefer exact match (language + country/script)
-                for (final supported in supportedLocales) {
-                  if (supported == locale) {
-                    return supported;
-                  }
-                }
-                // Fall back to language-only match
-                for (final supported in supportedLocales) {
-                  if (supported.languageCode == locale?.languageCode) {
-                    return supported;
-                  }
-                }
-                return const Locale('en');
-              },
+              localeResolutionCallback: (locale, _) =>
+                  resolveAppUiLocale(locale),
               builder: (context, child) {
                 final l10n = AppLocalizations.of(context);
                 CustomKeyboard.strings = KeyboardStrings(
@@ -357,6 +350,14 @@ class _MoonfinAppState extends State<MoonfinApp> {
                             onQualityChanged: _onGlassQualityChanged,
                             child: content,
                           );
+                          // The package reads Increase Contrast as Reduce
+                          // Transparency and swaps every pane for a whitened
+                          // frost, which washes out light text on Moonfin's
+                          // dark surfaces.
+                          content = GlassAccessibilityScope(
+                            reduceTransparency: false,
+                            child: content,
+                          );
                         }
                         // Has to sit inside MaterialApp for ScrollIntent to
                         // resolve, above the router so every route is covered,
@@ -385,7 +386,7 @@ class _MoonfinAppState extends State<MoonfinApp> {
                   ],
                 );
 
-                return ListenableBuilder(
+                final app = ListenableBuilder(
                   listenable: _prefs,
                   builder: (context, _) {
                     // Read here rather than hoisted above the builder, so a
@@ -413,6 +414,7 @@ class _MoonfinAppState extends State<MoonfinApp> {
                     );
                   },
                 );
+                return kIsWeb ? PlaybackTabTitle(child: app) : app;
               },
             );
           },
@@ -454,6 +456,53 @@ class _GlobalShortcutScopeState extends State<_GlobalShortcutScope>
   DateTime? _lastMouseThumbNavAt;
   String? _pendingRouteHistoryLocation;
   bool _exitDialogShowing = false;
+  bool _checkingLiveTvShortcut = false;
+
+  /// Whether Home can take a Live TV shortcut now. Nothing focused (focus
+  /// back at the root after a pop, or parked on this scope by a desktop mouse
+  /// scroll) counts as Home. Focus in a dialog, popup or overlay sheet doesn't.
+  bool _canTakeLiveTvShortcut() {
+    if (!_isHomeRoute()) return false;
+    // A sheet takes focus a couple of frames after it opens.
+    if (OverlaySheetController.hasOpenSheet) return false;
+    final focus = FocusManager.instance.primaryFocus;
+    if (focus == null ||
+        focus == FocusManager.instance.rootScope ||
+        focus == _focusNode) {
+      return true;
+    }
+    final focusContext = focus.context;
+    final focusRoute = focusContext == null || !focusContext.mounted
+        ? null
+        : ModalRoute.of(focusContext);
+    return focusRoute is PageRoute && focusRoute.isCurrent;
+  }
+
+  Future<void> _openLiveTvShortcut(LogicalKeyboardKey key) async {
+    if (_checkingLiveTvShortcut) return;
+    _checkingLiveTvShortcut = true;
+    try {
+      final client = GetIt.instance<MediaServerClient>();
+      final response = await client.liveTvApi.getChannels(
+        limit: 1,
+        enableTotalRecordCount: true,
+      );
+      final items = response['Items'] as List?;
+      final hasChannels =
+          (response['TotalRecordCount'] as int? ?? 0) > 0 ||
+          (items?.isNotEmpty ?? false);
+      if (!mounted || !hasChannels || !_canTakeLiveTvShortcut()) return;
+      appRouter.push(
+        key == LogicalKeyboardKey.guide
+            ? Destinations.liveTvGuide
+            : Destinations.liveTvRecordings,
+      );
+    } catch (_) {
+      // An unavailable or unauthorized Live TV service has no shortcut.
+    } finally {
+      _checkingLiveTvShortcut = false;
+    }
+  }
 
   @override
   void initState() {
@@ -470,6 +519,7 @@ class _GlobalShortcutScopeState extends State<_GlobalShortcutScope>
       _onRouterStateChanged();
     }
     WidgetsBinding.instance.addObserver(this);
+    if (_restoresWindowFocus) FocusManager.instance.addListener(_rememberFocus);
     if (PlatformDetection.isDesktop) {
       final prefs = GetIt.instance<UserPreferences>();
       _isMaximized =
@@ -752,6 +802,11 @@ class _GlobalShortcutScopeState extends State<_GlobalShortcutScope>
     }
 
     final key = event.logicalKey;
+    if ((key == LogicalKeyboardKey.guide || key.isRecordingsKey) &&
+        _canTakeLiveTvShortcut()) {
+      unawaited(_openLiveTvShortcut(key));
+      return true;
+    }
     final keys = HardwareKeyboard.instance.logicalKeysPressed;
     final ctrlPressed =
         keys.contains(LogicalKeyboardKey.controlLeft) ||
@@ -886,9 +941,39 @@ class _GlobalShortcutScopeState extends State<_GlobalShortcutScope>
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
-    final paused = state != AppLifecycleState.resumed;
-    _screensaverController.activityPaused = paused;
+    _screensaverController.activityPaused =
+        ScreensaverController.pausesActivity(state);
     _maybePausePlaybackForBackground(state);
+    if (_restoresWindowFocus) _carryFocusAcrossWindowSwitch(state);
+  }
+
+  // The view can park focus on the root as the window loses it, before the app
+  // turns inactive, and then Flutter has nothing to hand back. A half-typed
+  // field stops taking keys and Backspace acts as Back.
+  static final bool _restoresWindowFocus =
+      PlatformDetection.isWeb || PlatformDetection.isDesktop;
+  FocusNode? _lastFocus;
+  FocusNode? _focusBeforeSwitch;
+
+  void _rememberFocus() {
+    final primary = FocusManager.instance.primaryFocus;
+    if (primary != null && primary is! FocusScopeNode) _lastFocus = primary;
+  }
+
+  void _carryFocusAcrossWindowSwitch(AppLifecycleState state) {
+    if (state != AppLifecycleState.resumed) {
+      _focusBeforeSwitch ??= _lastFocus;
+      return;
+    }
+    final node = _focusBeforeSwitch;
+    _focusBeforeSwitch = null;
+    if (node == null) return;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (FocusManager.instance.primaryFocus is! FocusScopeNode) return;
+      if (node.context?.mounted == true && node.canRequestFocus) {
+        node.requestFocus();
+      }
+    });
   }
 
   void _maybePausePlaybackForBackground(AppLifecycleState state) {
@@ -939,6 +1024,7 @@ class _GlobalShortcutScopeState extends State<_GlobalShortcutScope>
       appRouter.routerDelegate.removeListener(_onRouterStateChanged);
     }
     WidgetsBinding.instance.removeObserver(this);
+    FocusManager.instance.removeListener(_rememberFocus);
     HardwareKeyboard.instance.removeHandler(_hardwareKeyHandler);
     _screensaverController.visible.removeListener(_onScreensaverVisibleChanged);
     _focusNode.dispose();
@@ -1010,7 +1096,10 @@ class _GlobalShortcutScopeState extends State<_GlobalShortcutScope>
     try {
       await windowManager.hide();
     } catch (_) {}
-    await AppExit.prepareForExit();
+    // A stuck teardown shouldn't keep the hidden window and its process alive.
+    try {
+      await AppExit.prepareForExit().timeout(const Duration(seconds: 5));
+    } catch (_) {}
     await windowManager.destroy();
   }
 
@@ -1073,11 +1162,17 @@ class _ConnectivityListenerState extends ConsumerState<_ConnectivityListener>
   StreamSubscription<ChatThread>? _chatMessageSub;
   StreamSubscription<AchievementUnlocks>? _unlockSub;
   StreamSubscription<SeerrNotificationEvent>? _seerrNotificationSub;
+  StreamSubscription<MoonbaseRoomSummary>? _partyAlertSub;
 
   @override
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
+    if (GetIt.instance.isRegistered<WatchPartyRoomsService>()) {
+      _partyAlertSub = GetIt.instance<WatchPartyRoomsService>().alerts.listen(
+        _handlePartyAlert,
+      );
+    }
     ref.read(syncPlayRuntimeCoordinatorProvider);
     final manager = ref.read(syncPlayManagerProvider);
     _syncPlayEventsSub = manager.uiEvents.listen(_handleSyncPlayEvent);
@@ -1123,6 +1218,7 @@ class _ConnectivityListenerState extends ConsumerState<_ConnectivityListener>
     _chatMessageSub?.cancel();
     _unlockSub?.cancel();
     _seerrNotificationSub?.cancel();
+    _partyAlertSub?.cancel();
     if (GetIt.instance.isRegistered<ServerMessagesService>()) {
       GetIt.instance<ServerMessagesService>().removeListener(
         _handleServerMessagesChanged,
@@ -1216,6 +1312,55 @@ class _ConnectivityListenerState extends ConsumerState<_ConnectivityListener>
     final matches = appRouter.routerDelegate.currentConfiguration.matches;
     final path = matches.isEmpty ? '' : matches.last.matchedLocation;
     return Destinations.isPlayerRoute(path);
+  }
+
+  /// Party alerts: a TV banner that never takes focus and stays 8 seconds,
+  /// with the room first in the Home row, a toast with Join and Not now on
+  /// desktop, and a banner to tap on a phone.
+  void _handlePartyAlert(MoonbaseRoomSummary room) {
+    final navContext = _navigatorContext();
+    if (navContext == null) return;
+    final l10n = AppLocalizations.of(navContext);
+    final title = l10n.watchPartyStartedBy(room.hostName);
+    final body = room.isPlaying
+        ? '${watchPartyRoomTitle(l10n, room)} · '
+              '${l10n.watchPartyWatchingCount(room.memberCount)}'
+        : l10n.watchPartyInLobbyCount(
+            watchPartyRoomTitle(l10n, room),
+            room.memberCount,
+          );
+    void join() {
+      final context = _navigatorContext();
+      if (context != null) unawaited(joinListedRoom(context, room));
+    }
+
+    if (PlatformDetection.useLeanbackUi) {
+      FloatingNotification.show(
+        navContext,
+        title,
+        '$body\n${l10n.watchPartyFirstOnHome}',
+        null,
+        icon: Icons.groups_rounded,
+        duration: const Duration(seconds: 8),
+      );
+    } else if (PlatformDetection.isDesktop) {
+      FloatingNotification.show(
+        navContext,
+        title,
+        body,
+        null,
+        icon: Icons.groups_rounded,
+        actions: [(l10n.notNow, () {}), (l10n.syncPlayJoin, join)],
+      );
+    } else {
+      FloatingNotification.show(
+        navContext,
+        title,
+        body,
+        join,
+        icon: Icons.groups_rounded,
+      );
+    }
   }
 
   /// A banner for a chat message from a friend. Tapping it opens the chat.

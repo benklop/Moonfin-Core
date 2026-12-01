@@ -245,9 +245,21 @@ class _AudioPreferencesScreenState extends State<_AudioPreferencesScreen> {
                 subtitle: l10n.compressDynamicRange,
                 icon: Icons.nights_stay,
               ),
+              if (PlatformDetection.isApple || PlatformDetection.isAppleTV)
+                StringPickerPreferenceTile(
+                  preference: UserPreferences.loudnessTargetLufs,
+                  title: l10n.loudnessTarget,
+                  description: l10n.loudnessTargetDescription,
+                  icon: Icons.graphic_eq,
+                  options: {
+                    'off': l10n.off,
+                    '-24': l10n.loudnessTargetStandard,
+                    '-16': l10n.loudnessTargetLoud,
+                  },
+                ),
             ],
           ),
-          const _SectionHeader('Audio Stream'),
+          _SectionHeader(l10n.settingsAudioStreamSection),
           adaptiveListSection(
             children: [
               StringPickerPreferenceTile(
@@ -278,7 +290,7 @@ class _AudioPreferencesScreenState extends State<_AudioPreferencesScreen> {
           ),
 
           if (!PlatformDetection.isWeb) ...[
-            const _SectionHeader('Audio Output'),
+            _SectionHeader(l10n.settingsAudioOutputSection),
             adaptiveListSection(
               children: [
                 EnumPreferenceTile<AudioPassthroughMode>(
@@ -323,13 +335,32 @@ class _AudioPreferencesScreenState extends State<_AudioPreferencesScreen> {
                       AudioPassthroughOutput.platform => l10n.auto,
                       AudioPassthroughOutput.iecPacker =>
                         l10n.settingsAudioPassthroughOutputIecLabel,
+                      AudioPassthroughOutput.iecTrueHd =>
+                        l10n.settingsAudioPassthroughOutputIecTrueHdLabel,
                     },
                     dialogLabelOf: (output) => switch (output) {
                       AudioPassthroughOutput.platform =>
                         l10n.settingsAudioPassthroughOutputPlatform,
                       AudioPassthroughOutput.iecPacker =>
                         l10n.settingsAudioPassthroughOutputIec,
+                      AudioPassthroughOutput.iecTrueHd =>
+                        l10n.settingsAudioPassthroughOutputIecTrueHd,
                     },
+                    dialogSubtitleOf: (output) => switch (output) {
+                      AudioPassthroughOutput.platform =>
+                        l10n.settingsAudioPassthroughOutputPlatformHint,
+                      AudioPassthroughOutput.iecPacker =>
+                        l10n.settingsAudioPassthroughOutputIecHint,
+                      AudioPassthroughOutput.iecTrueHd =>
+                        l10n.settingsAudioPassthroughOutputIecTrueHdHint,
+                    },
+                  ),
+                if (PlatformDetection.isLinux)
+                  SwitchPreferenceTile(
+                    preference: UserPreferences.passthroughSilentFallback,
+                    title: l10n.settingsAudioPassthroughFallback,
+                    subtitle: l10n.settingsAudioPassthroughFallbackDescription,
+                    icon: Icons.volume_up,
                   ),
                 SwitchPreferenceTile(
                   preference: UserPreferences.downmixToStereo,
@@ -337,10 +368,17 @@ class _AudioPreferencesScreenState extends State<_AudioPreferencesScreen> {
                   subtitle: l10n.settingsDownmixToStereoDescription,
                   icon: Icons.speaker,
                 ),
+                if (PlatformDetection.isIOS || PlatformDetection.isAppleTV)
+                  SwitchPreferenceTile(
+                    preference: UserPreferences.binauralHeadphones,
+                    title: l10n.binauralHeadphones,
+                    subtitle: l10n.binauralHeadphonesSubtitle,
+                    icon: Icons.headphones,
+                  ),
               ],
             ),
             if (isManual && _showPassthroughToggles) ...[
-              const _SectionHeader('Passthrough Settings'),
+              _SectionHeader(l10n.settingsPassthroughSettingsSection),
               adaptiveListSection(
                 children: [
                   SwitchPreferenceTile(
@@ -396,7 +434,7 @@ class _AudioPreferencesScreenState extends State<_AudioPreferencesScreen> {
                 ],
               ),
             ],
-            const _SectionHeader('Advanced'),
+            _SectionHeader(l10n.settingsAdvancedSection),
             adaptiveListSection(
               children: [
                 IntPickerPreferenceTile(

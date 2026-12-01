@@ -1,4 +1,5 @@
 import 'package:dio/dio.dart';
+import 'package:server_core/server_core.dart';
 import 'package:server_jellyfin/src/api/jellyfin_users_api.dart';
 import 'package:test/test.dart';
 
@@ -34,6 +35,28 @@ class _FakeServer extends Interceptor {
 Dio _dio(_FakeServer server) => Dio()..interceptors.add(server);
 
 void main() {
+  group('updateUserConfiguration', () {
+    test('logs the library ids when the server turns the body down', () async {
+      final logged = <String>[];
+      ServerLog.sink = (category, level, message, {error}) =>
+          logged.add(message);
+      addTearDown(() => ServerLog.sink = null);
+      final server = _FakeServer(400, {
+        'title': 'One or more validation errors occurred.',
+      });
+      final config = UserConfiguration.fromJson({
+        'MyMediaExcludes': ['not-a-guid'],
+      });
+
+      await expectLater(
+        JellyfinUsersApi(_dio(server)).updateUserConfiguration(config),
+        throwsA(isA<DioException>()),
+      );
+      expect(logged.single, contains('rejected with 400'));
+      expect(logged.single, contains('MyMediaExcludes: [not-a-guid]'));
+    });
+  });
+
   group('getAccessSchedules', () {
     test(
       'reads the user by id, which still answers outside the schedule',
@@ -102,6 +125,53 @@ void main() {
 
       expect(
         JellyfinUsersApi(_dio(server)).getAccessSchedules('abc'),
+        throwsA(isA<DioException>()),
+      );
+    });
+  });
+
+  group('getAccessWindow', () {
+    test('reads the plugin window', () async {
+      final server = _FakeServer(200, {
+        'allowed': false,
+        'secondsUntilOpen': 3601,
+      });
+
+      final window = await JellyfinUsersApi(_dio(server)).getAccessWindow();
+
+      expect(server.requests.single.path, '/Moonfin/AccessWindow');
+      expect(
+        window,
+        const AccessWindow(allowed: false, untilOpen: Duration(seconds: 3601)),
+      );
+    });
+
+    test('is null for a server without the endpoint', () async {
+      final server = _FakeServer(404, 'Not Found');
+
+      expect(await JellyfinUsersApi(_dio(server)).getAccessWindow(), isNull);
+    });
+
+    test('is null for a plugin that can\'t read the schedule', () async {
+      final server = _FakeServer(501, 'Not Implemented');
+
+      expect(await JellyfinUsersApi(_dio(server)).getAccessWindow(), isNull);
+    });
+
+    test('fails on a 200 that isn\'t a window, so it is asked again', () async {
+      final server = _FakeServer(200, '<html>Proxy error</html>');
+
+      expect(
+        JellyfinUsersApi(_dio(server)).getAccessWindow(),
+        throwsA(isA<FormatException>()),
+      );
+    });
+
+    test('lets any other failure through', () async {
+      final server = _FakeServer(500, 'Error processing request.');
+
+      expect(
+        JellyfinUsersApi(_dio(server)).getAccessWindow(),
         throwsA(isA<DioException>()),
       );
     });

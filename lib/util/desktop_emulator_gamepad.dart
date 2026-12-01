@@ -41,6 +41,8 @@ class DesktopEmulatorGamepad {
     GamepadButton.rightTrigger: _rightTrigger,
     GamepadButton.back: 'SELECT',
     GamepadButton.start: 'START',
+    // The Guide button opens the in-game menu.
+    GamepadButton.home: 'MENU',
     GamepadButton.leftStick: 'BUTTON_10',
     GamepadButton.rightStick: 'BUTTON_11',
   };

@@ -23,6 +23,10 @@
   </dict>
   <key>NSLocalNetworkUsageDescription</key>
   <string>Moonfin uses the local network to stream media from your server and to receive a client certificate from your phone when you add one on this device.</string>
+  <key>NSUserActivityTypes</key>
+  <array>
+    <string>TVUserActivityTypeBrowsingChannelGuide</string>
+  </array>
   <key>CFBundleDevelopmentRegion</key>
   <string>$(DEVELOPMENT_LANGUAGE)</string>
   <key>CFBundleDisplayName</key>
@@ -65,6 +69,29 @@
   -->
   <key>FLTAssetsPath</key>
   <string>flutter_assets</string>
+  <!-- Keep the engine's built-in deep linking off so raw moonfin:// URIs
+       only reach DeepLinkService. -->
+  <key>FlutterDeepLinkingEnabled</key>
+  <false/>
+  <key>UIApplicationSceneManifest</key>
+  <dict>
+    <key>UIApplicationSupportsMultipleScenes</key>
+    <false/>
+    <key>UISceneConfigurations</key>
+    <dict>
+      <key>UIWindowSceneSessionRoleApplication</key>
+      <array>
+        <dict>
+          <key>UISceneClassName</key>
+          <string>UIWindowScene</string>
+          <key>UISceneConfigurationName</key>
+          <string>flutter</string>
+          <key>UISceneDelegateClassName</key>
+          <string>$(PRODUCT_MODULE_NAME).SceneDelegate</string>
+        </dict>
+      </array>
+    </dict>
+  </dict>
   <key>UIMainStoryboardFile</key>
   <string>Main</string>
   <key>UIRequiredDeviceCapabilities</key>

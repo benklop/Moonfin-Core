@@ -2,6 +2,8 @@ package org.moonfin.androidtv
 
 import android.view.KeyEvent
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class NativeMappingTablesTest {
@@ -135,5 +137,58 @@ class NativeMappingTablesTest {
         val table = NativeMappingTables.custom(emptyMap())
         assertEquals(NativeMappingTables.RETRO_A, table[KeyEvent.KEYCODE_DPAD_CENTER])
         assertEquals(NativeMappingTables.RETRO_L2, table[KeyEvent.KEYCODE_BUTTON_L2])
+    }
+
+    @Test
+    fun `the emulator js table maps the guide button to menu`() {
+        assertEquals("MENU", GameInputRouter.EMULATOR_JS_KEYS[KeyEvent.KEYCODE_BUTTON_MODE])
+        // Start and Select keep their long-standing labels: the chord is a UI
+        // gesture, not a rename.
+        assertEquals("START", GameInputRouter.EMULATOR_JS_KEYS[KeyEvent.KEYCODE_BUTTON_START])
+        assertEquals("SELECT", GameInputRouter.EMULATOR_JS_KEYS[KeyEvent.KEYCODE_BUTTON_SELECT])
+    }
+}
+
+class GameInputRouterDrainTest {
+    private val router = GameInputRouter(
+        object : GameInputRouter.Callbacks {
+            override fun onEmulatorButton(label: String, pressed: Boolean, device: Map<String, String>?) {}
+            override fun onEmulatorKeyboard(keyCode: Int) {}
+            override fun onNavigate(axis: String, direction: String) {}
+            override fun onBlockedPadButton() {}
+        },
+    )
+
+    @Test
+    fun `a label held at exit is consumed until its release, then freed`() {
+        router.armDrainForTest(listOf("BUTTON_2"))
+        // The press is still down: repeats and the release are all eaten.
+        assertTrue(router.drainForTest(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_BUTTON_A))
+        assertTrue(router.drainForTest(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_BUTTON_A))
+        // Released: the same button is plain input again.
+        assertFalse(router.drainForTest(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_BUTTON_A))
+    }
+
+    @Test
+    fun `unrelated buttons pass through a live drain`() {
+        router.armDrainForTest(listOf("BUTTON_2"))
+        assertFalse(router.drainForTest(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_BUTTON_B))
+        // The drain itself is untouched by the pass-through.
+        assertTrue(router.drainForTest(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_BUTTON_A))
+    }
+
+    @Test
+    fun `a key with no emulator label is never drained`() {
+        router.armDrainForTest(listOf("BUTTON_2"))
+        // C is a real pad button with no EmulatorJS label, so it is invisible
+        // to the drain whatever is held.
+        assertFalse(router.drainForTest(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_BUTTON_C))
+    }
+
+    @Test
+    fun `starting a new game clears an armed drain`() {
+        router.armDrainForTest(listOf("BUTTON_2"))
+        router.setGameActive(true)
+        assertFalse(router.drainForTest(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_BUTTON_A))
     }
 }

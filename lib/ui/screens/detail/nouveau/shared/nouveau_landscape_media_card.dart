@@ -10,6 +10,7 @@ import '../../../../../util/focus/dpad_keys.dart';
 import '../../../../widgets/focus/focusable_wrapper.dart';
 import '../../../../widgets/media_badge.dart';
 import '../../../../widgets/offline_aware_image.dart';
+import '../../../../widgets/poster_badges.dart';
 
 class NouveauLandscapeMediaCard extends StatefulWidget {
   final AggregatedItem item;
@@ -24,6 +25,9 @@ class NouveauLandscapeMediaCard extends StatefulWidget {
 
   /// Compact touch-first presentation used on phones in both orientations.
   final bool compactLayout;
+
+  /// When true, omits the overview text below the title.
+  final bool hideOverview;
 
   final VoidCallback? onArtworkSelect;
   final VoidCallback? onContextAction;
@@ -47,6 +51,7 @@ class NouveauLandscapeMediaCard extends StatefulWidget {
     required this.isNextUp,
     required this.suppressArtworkFocus,
     this.compactLayout = false,
+    this.hideOverview = false,
     this.onArtworkSelect,
     this.onContextAction,
     this.onDetailsSelect,
@@ -563,6 +568,26 @@ class NouveauLandscapeMediaCardState
                     ),
                   ),
 
+                  // Labels start past the favourite heart, the watched tick
+                  // and the episode number. The play button draws over them.
+                  Positioned(
+                    top: _showFavoriteIndicator ? 40 : 10,
+                    left: 10,
+                    child: IgnorePointer(
+                      child: PosterBadges(itemId: item.id, scale: 0.8),
+                    ),
+                  ),
+                  Positioned.fill(
+                    child: PosterBadgeCorners(
+                      itemId: item.id,
+                      scale: 0.8,
+                      top: _showWatchedIndicator || _showNextUpIndicator
+                          ? 40
+                          : 10,
+                      bottom: 44,
+                    ),
+                  ),
+
                   Positioned(
                     right: compact ? 10 : 12,
                     bottom: compact ? 10 : 12,
@@ -632,7 +657,7 @@ class NouveauLandscapeMediaCardState
     final textTheme = theme.textTheme;
     final foreground = AppColorScheme.onSurface;
 
-    final overview = (item.overview ?? '').trim();
+    final overview = widget.hideOverview ? '' : (item.overview ?? '').trim();
 
     if (widget.compactLayout) {
       return MouseRegion(

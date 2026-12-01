@@ -21,6 +21,7 @@ import '../../../../preference/detail_section_layout.dart';
 import '../../../../preference/preference_constants.dart';
 import '../../../../preference/user_preferences.dart';
 import '../upcoming_episode_badge.dart';
+import '../../../../util/date_format_util.dart';
 import '../../../../util/overview_text.dart';
 import '../../../../util/seerr_credits.dart';
 import '../../../../util/platform_detection.dart';
@@ -29,6 +30,7 @@ import '../../../navigation/playback_launcher.dart';
 import '../../../widgets/focus/can_claim_initial_focus.dart';
 import '../../../widgets/live_tv/incomplete_recording.dart';
 import '../../../widgets/logo_view.dart';
+import '../../../widgets/separated_wrap.dart';
 import '../../../widgets/navigation_layout.dart';
 import '../../../widgets/offline_aware_image.dart';
 import '../../../widgets/quick_return_wrapper.dart';
@@ -291,8 +293,9 @@ class _SpotlightDetailContentState extends State<SpotlightDetailContent> {
     _tmdbStudiosItemId = item.id;
 
     final tmdbId = item.tmdbId;
+    final tmdbType = TmdbRepository.tmdbMediaTypeForItemType(item.type);
     final pluginAvailable = GetIt.instance<PluginSyncService>().pluginAvailable;
-    if (tmdbId == null || !pluginAvailable) {
+    if (tmdbType == null || tmdbId == null || !pluginAvailable) {
       if (_tmdbStudios.isNotEmpty && mounted) {
         setState(() => _tmdbStudios = const []);
       }
@@ -302,7 +305,7 @@ class _SpotlightDetailContentState extends State<SpotlightDetailContent> {
     final companies = await GetIt.instance<TmdbRepository>()
         .getProductionCompanies(
           tmdbId: tmdbId,
-          type: item.type == 'Series' ? 'tv' : 'movie',
+          type: tmdbType,
         );
     if (!mounted || companies == null) return;
     // The item can swap while this is in flight, and a slower response for
@@ -419,7 +422,11 @@ class _SpotlightDetailContentState extends State<SpotlightDetailContent> {
         () => context.push(Destinations.seerrCollection(collectionId)),
       ),
       openStudio: (name) =>
-          _closeModalThen(() => context.push(Destinations.studio(name))),
+          _closeModalThen(
+            () => context.push(
+              Destinations.studio(name, serverId: item.serverId),
+            ),
+          ),
       playFromChapter: (position) =>
           _closeModalThen(() => widget.onPlayFromChapter?.call(position)),
       playExtra: (extra) => _closeModalThen(() => _playItems([extra], 0)),
@@ -687,6 +694,7 @@ class _SpotlightDetailContentState extends State<SpotlightDetailContent> {
     Map<String, dynamic>? selectedSource, {
     required bool showLogo,
     required bool showVersionBadge,
+    String? realName,
   }) {
     final textTheme = Theme.of(context).textTheme;
     final logoScaleFactor = _desktopScale > 1.1 ? 0.70 : 1.0;
@@ -697,9 +705,10 @@ class _SpotlightDetailContentState extends State<SpotlightDetailContent> {
     final logoId = logoTag != null
         ? (item.logoImageTag != null ? item.id : item.seriesId)
         : null;
+    final itemName = realName ?? item.name;
 
     final titleText = Text(
-      item.name,
+      itemName,
       style: (_landscape ? textTheme.displaySmall : textTheme.headlineMedium)
           ?.copyWith(fontWeight: FontWeight.w700, color: _titleColor),
     );
@@ -861,6 +870,8 @@ class _SpotlightDetailContentState extends State<SpotlightDetailContent> {
     final muted = AppColorScheme.onBackground.withValues(alpha: 0.75);
     final style = textTheme.bodyMedium?.copyWith(color: muted);
 
+    final showFullDate = widget.prefs.get(UserPreferences.detailShowFullDate);
+    final locale = Localizations.localeOf(context).toString();
     final hidden = detailMetadataLayout.hidden(widget.prefs);
     final ordered = detailMetadataLayout.ordered(
       DetailMetadataItem.values,
@@ -878,7 +889,13 @@ class _SpotlightDetailContentState extends State<SpotlightDetailContent> {
       if (hidden.contains(entry.id)) continue;
       switch (entry) {
         case DetailMetadataItem.year:
-          addText(item.productionYear?.toString());
+          addText(
+            formatDetailReleaseDate(
+              item,
+              showFullDate: showFullDate,
+              locale: locale,
+            ),
+          );
         case DetailMetadataItem.parentalRating:
           addText(item.officialRating);
         case DetailMetadataItem.runtimeAndSeasons:
@@ -953,16 +970,11 @@ class _SpotlightDetailContentState extends State<SpotlightDetailContent> {
 
     if (pieces.isEmpty) return const SizedBox.shrink();
 
-    final separated = <Widget>[];
-    for (var i = 0; i < pieces.length; i++) {
-      if (i > 0) separated.add(Text('·', style: style));
-      separated.add(pieces[i]);
-    }
-    return Wrap(
-      crossAxisAlignment: WrapCrossAlignment.center,
+    return SeparatedWrap(
+      separator: Text('·', style: style),
       spacing: 8,
       runSpacing: 6,
-      children: separated,
+      children: pieces,
     );
   }
 
@@ -1110,6 +1122,8 @@ class _SpotlightDetailContentState extends State<SpotlightDetailContent> {
     AggregatedItem item,
     List<SpotlightCardSpec> cards,
   ) {
+    final series = item.type == 'BookSeries' ? item : null;
+    item = _vm.seriesFeaturedBook ?? item;
     final overview = cleanOverview(item.overview?.trim());
     final isPerson = item.type == 'Person';
     final visibility = DetailSectionVisibility.of(widget.prefs);
@@ -1133,13 +1147,14 @@ class _SpotlightDetailContentState extends State<SpotlightDetailContent> {
         (!isPerson || visibility.shows(DetailSection.biography)) &&
         !hidesMediaDescription(
           itemType: item.type,
-          hideMediaDescription: widget.prefs.get(
-            UserPreferences.hideDetailsMediaDescription,
-          ),
+          prefs: widget.prefs,
+          isSeerr: _vm.isSeerrOnly,
         );
     final tagline = isPerson || !visibility.shows(DetailSection.tagline)
         ? null
         : _buildTagline(context, item);
+    final itemName = series?.name ?? item.name;
+    final realItem = series ?? item;
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
@@ -1155,6 +1170,7 @@ class _SpotlightDetailContentState extends State<SpotlightDetailContent> {
             selectedSource,
             showLogo: visibility.shows(DetailSection.logo),
             showVersionBadge: visibility.shows(DetailSection.versionBadge),
+            realName: itemName,
           ),
         const SizedBox(height: 8),
         if (!isPerson) ...[
@@ -1182,7 +1198,7 @@ class _SpotlightDetailContentState extends State<SpotlightDetailContent> {
           _buildOverview(context, overview),
         ],
         const SizedBox(height: 16),
-        _buildActions(context, item, cards),
+        _buildActions(context, realItem, cards),
       ],
     );
   }

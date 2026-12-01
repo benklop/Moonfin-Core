@@ -361,6 +361,29 @@ internal class NativePadInput(
         }
         if (event.action != KeyEvent.ACTION_DOWN && event.action != KeyEvent.ACTION_UP) return true
 
+        // The Select+Start chord: Select lands while Start is still in its
+        // deferred hold, so the menu opens and BOTH buttons are swallowed --
+        // neither may pulse the core, which would read a Select press mid-hold
+        // as an in-game action. The chord is a fixed UI gesture, so it ignores
+        // any custom binding the profile gave Select.
+        if (keyCode == KeyEvent.KEYCODE_BUTTON_SELECT) {
+            if (event.action == KeyEvent.ACTION_DOWN) {
+                if (state.startTimer != null && !state.startConsumed) {
+                    state.startTimer?.let(handler::removeCallbacks)
+                    state.startTimer = null
+                    state.startConsumed = true
+                    state.selectSwallowed = true
+                    bridge.onMenu(state.port)
+                    return true
+                }
+            } else if (state.selectSwallowed) {
+                // The chord's Select was never bound; its release is too.
+                state.selectSwallowed = false
+                return true
+            }
+            // An ordinary Select falls through to the table below.
+        }
+
         // Menus always run on the default layout, for every device and not just
         // the shared keyboard state. Bindings are 1:1 now, so a remap can leave
         // a key unbound -- and a user who unbinds B must still be able to hold
@@ -790,6 +813,9 @@ internal class NativePadInput(
         state.pulseTimer?.let(handler::removeCallbacks)
         state.startTimer = null
         state.pulseTimer = null
+        // A swallowed chord edge must not survive a focus loss, or the next
+        // ordinary Select release would be eaten as its ghost.
+        state.selectSwallowed = false
         state.keyMask = 0
         state.motionMask = 0
         state.pulseMask = 0
@@ -986,6 +1012,9 @@ internal class NativePadInput(
         var startTimer: Runnable? = null,
         var pulseTimer: Runnable? = null,
         var startConsumed: Boolean = false,
+        // Set while a Select press belonged to the Select+Start chord, so its
+        // release is swallowed rather than clearing a bit that was never set.
+        var selectSwallowed: Boolean = false,
         // Latched stick direction, kept per axis so the hysteresis below has a
         // previous value to hold on to. Hat axes are stateless.
         var stickDirX: Int = 0,

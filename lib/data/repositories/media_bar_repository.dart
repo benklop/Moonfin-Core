@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'dart:math' as math;
 
 import 'package:dio/dio.dart';
+import 'package:flutter/foundation.dart';
 import 'package:get_it/get_it.dart';
 import 'package:jellyfin_preference/jellyfin_preference.dart';
 import 'package:server_core/server_core.dart';
@@ -18,6 +19,7 @@ import '../services/library_scope_service.dart';
 import '../services/plugin_sync_service.dart';
 import '../utils/blocked_ratings.dart';
 import '../utils/bounded_concurrency.dart';
+import '../utils/latest_media_row_normalizer.dart';
 import 'tmdb_repository.dart';
 
 class MediaBarRepository {
@@ -29,7 +31,7 @@ class MediaBarRepository {
   static const _fields =
       'Type,Genres,OfficialRating,CommunityRating,CriticRating,'
       'RunTimeTicks,ProductionYear,ImageTags,BackdropImageTags,'
-      'Overview,ProviderIds';
+      'Overview,ProviderIds,PremiereDate,Taglines,ChildCount';
 
   MediaBarRepository(this._client, this._prefs);
 
@@ -143,19 +145,27 @@ class MediaBarRepository {
         return const MediaBarDisabled();
       }
 
-      final allItems = <Map<String, dynamic>>[];
       final seenIds = <String>{};
       final usable = _usableFor(excludedGenres);
+      final newMovieDays = _isNewReleaseSource
+          ? _prefs.get(UserPreferences.mediaBarNewMovieDays)
+          : null;
+      final now = DateTime.now();
+      final dated = _isDatedSource;
       var usableCount = 0;
-      // A source still waiting for a slot is skipped once the pool holds twice
-      // the item count to choose from. The order is shuffled so the skipped
-      // ones change from one load to the next.
+      // A random source still waiting for a slot is skipped once the pool
+      // holds twice the item count to choose from. The order is shuffled so
+      // the skipped ones change from one load to the next. A dated source
+      // reads every library, since any of them can hold the newest titles.
       final enough = maxItems * 2;
-      await mapBounded(
-        allParentIds.toList()..shuffle(_random),
+      final parents = allParentIds.toList();
+      if (!dated) parents.shuffle(_random);
+      final batches = await mapBounded(
+        parents,
         _sourceConcurrency,
         (parentId) async {
-          if (usableCount >= enough) return null;
+          if (!dated && usableCount >= enough) return null;
+          final kept = <Map<String, dynamic>>[];
           try {
             final batch = await _fetchItems(
               allParentItemTypes[parentId] ?? includeTypes,
@@ -165,15 +175,34 @@ class MediaBarRepository {
             for (final item in batch) {
               final id = item['Id']?.toString();
               if (id != null && !seenIds.add(id)) continue;
-              allItems.add(item);
-              if (usable(item)) usableCount++;
+              // A server can send movies outside the window (Silo ignores the
+              // date floor), so they're dropped before they count, or they'd
+              // stop the search before a later source's new ones come in.
+              if (newMovieDays != null &&
+                  item['Type'] == 'Movie' &&
+                  mediaBarNewMovieOf(item, days: newMovieDays, now: now) ==
+                      null) {
+                continue;
+              }
+              if (!usable(item)) continue;
+              kept.add(item);
+              usableCount++;
             }
           } catch (_) {
             // Keep fetching remaining libraries if one fails
           }
-          return null;
+          return kept;
         },
       );
+      // Each library comes back newest first, so a dated source takes one
+      // title from each in turn.
+      final allItems = dated
+          ? [
+              for (var i = 0; batches.any((b) => i < (b?.length ?? 0)); i++)
+                for (final batch in batches)
+                  if (batch != null && i < batch.length) batch[i],
+            ]
+          : [for (final batch in batches) ...?batch];
       if (!GetIt.instance.isRegistered<MediaBarRepository>() ||
           GetIt.instance<MediaBarRepository>() != this) {
         return const MediaBarDisabled();
@@ -186,21 +215,23 @@ class MediaBarRepository {
       );
 
       if (selected.isEmpty && allParentIds.isNotEmpty) {
-        final fallbackItems = <Map<String, dynamic>>[];
-        final targetTypes = allParentItemTypes[allParentIds.first] ?? includeTypes;
-        fallbackItems.addAll(
-          await _fetchItems(
-            targetTypes,
-            fetchLimit,
-            parentId: allParentIds.first,
-          ),
-        );
-
-        selected = _selectItemsWithBackdrops(
-          fallbackItems,
-          maxItems,
-          excludedGenres,
-        );
+        // Asking again for new releases would find nothing again, so a quiet
+        // window shows random titles from the first library that has some.
+        final newReleases = _isNewReleaseSource;
+        final retryParents = newReleases ? allParentIds : [allParentIds.first];
+        for (final parentId in retryParents) {
+          selected = _selectItemsWithBackdrops(
+            await _fetchItems(
+              allParentItemTypes[parentId] ?? includeTypes,
+              fetchLimit,
+              parentId: parentId,
+              random: newReleases,
+            ),
+            maxItems,
+            excludedGenres,
+          );
+          if (selected.isNotEmpty) break;
+        }
       }
 
       if (selected.isEmpty) {
@@ -217,8 +248,18 @@ class MediaBarRepository {
         );
       }
 
+      final movieLabels =
+          _prefs.get(UserPreferences.mediaBarNewReleaseBanner) &&
+          _newReleaseKinds.contains(UserPreferences.mediaBarNewMovie);
+      final labels = movieLabels
+          ? _newMovies(selected)
+          : const <String, MediaBarNewReleaseInfo>{};
+
       final items = await _mixInExternal(
-        selected.map(_toSlideItem).toList(),
+        [
+          for (final item in selected)
+            _toSlideItem(item).withNewRelease(labels[item['Id']?.toString()]),
+        ],
         externalPool,
         maxItems,
         excludedGenres,
@@ -239,8 +280,7 @@ class MediaBarRepository {
         excludedGenres,
       );
       if (selected.isNotEmpty) {
-        final items = selected.map(_toSlideItem).toList();
-        return MediaBarReady(items);
+        return MediaBarReady(selected.map(_toSlideItem).toList());
       }
       return MediaBarError(e);
     }
@@ -251,10 +291,15 @@ class MediaBarRepository {
     int maxItems,
     Set<String> excludedGenres,
   ) {
-    final withBackdrops = source.where(_usableFor(excludedGenres)).toList()
-      ..shuffle();
+    final withBackdrops = source.where(_usableFor(excludedGenres)).toList();
+    if (!_isDatedSource) withBackdrops.shuffle();
     return withBackdrops.take(maxItems).toList();
   }
+
+  /// Every source but Random keeps the server's newest first order.
+  bool get _isDatedSource =>
+      _prefs.get(UserPreferences.mediaBarSourceType) !=
+      UserPreferences.mediaBarSourceRandom;
 
   /// The check an item has to pass to go on the bar.
   bool Function(Map<String, dynamic>) _usableFor(Set<String> excludedGenres) {
@@ -328,7 +373,12 @@ class MediaBarRepository {
         return const <Map<String, dynamic>>[];
       }
 
-      return await _fetchItems(itemTypes, limit, parentId: libraryId);
+      return await _fetchItems(
+        itemTypes,
+        limit,
+        parentId: libraryId,
+        random: _isNewReleaseSource,
+      );
     } catch (_) {
       return const <Map<String, dynamic>>[];
     }
@@ -338,79 +388,61 @@ class MediaBarRepository {
     return value?.toString().trim().toLowerCase() ?? '';
   }
 
-  /// How many titles each source hands the selector. The random source reads
-  /// this many from a random place in the library, and the dated ones read
-  /// this many of the newest.
+  /// How many titles each source hands the selector. The random source asks
+  /// the server for this many in a random order, and the dated ones read this
+  /// many of the newest.
   static const _poolSize = 40;
 
   /// How many libraries and collections are read at once.
   static const _sourceConcurrency = 6;
 
+  /// [random] skips the chosen source and reads a random window.
   Future<List<Map<String, dynamic>>> _fetchItems(
     List<String>? itemTypes,
     int limit, {
     String? parentId,
+    bool random = false,
   }) async {
     if (!GetIt.instance.isRegistered<MediaBarRepository>() ||
         GetIt.instance<MediaBarRepository>() != this) {
       return const <Map<String, dynamic>>[];
     }
-    final sourceType = _prefs.get(UserPreferences.mediaBarSourceType);
+    final sourceType = random
+        ? UserPreferences.mediaBarSourceRandom
+        : _prefs.get(UserPreferences.mediaBarSourceType);
+    if (sourceType == UserPreferences.mediaBarSourceNewReleases) {
+      return _fetchNewReleases(itemTypes, limit, parentId: parentId);
+    }
     if (sourceType == UserPreferences.mediaBarSourceRecentlyAdded ||
         sourceType == UserPreferences.mediaBarSourceRecentlyReleased) {
       return _fetchDatedItems(sourceType, itemTypes, limit, parentId: parentId);
     }
     try {
-      // Get the total count for this parent so we can pick a random window.
-      // Asking for a single item keeps it cheap.
-      final countResponse = await _client.itemsApi
+      final response = await _client.itemsApi
           .getItems(
             includeItemTypes: itemTypes,
-            sortBy: 'SortName',
+            sortBy: 'Random',
             sortOrder: 'Ascending',
             // A library the user has grouped with others holds those libraries
             // rather than the titles, so only a recursive walk reaches anything.
             // The type filter keeps the walk to movies and series either way.
             recursive: true,
+            // With grouping into collections on, Jellyfin would hand back the
+            // collection in place of its titles, and the bar skips those.
+            collapseBoxSetItems: false,
             parentId: parentId,
-            limit: 1,
-            enableTotalRecordCount: true,
-          )
-          .timeout(const Duration(seconds: 15));
-
-      final total = countResponse['TotalRecordCount'] as int? ?? 0;
-
-      if (total <= 0) {
-        return const <Map<String, dynamic>>[];
-      }
-
-      // Fetch a random window with the fields and backdrop tags the selector
-      // needs. A small library takes its whole set starting from the first item.
-      final windowSize = math.min(total, _poolSize);
-      final maxStartIndex = total - windowSize;
-      final startIndex = maxStartIndex > 0
-          ? _random.nextInt(maxStartIndex + 1)
-          : 0;
-
-      final windowResponse = await _client.itemsApi
-          .getItems(
-            includeItemTypes: itemTypes,
-            sortBy: 'SortName',
-            sortOrder: 'Ascending',
-            recursive: true,
-            parentId: parentId,
-            startIndex: startIndex,
-            limit: windowSize,
+            limit: _poolSize,
             fields: _fields,
             enableTotalRecordCount: false,
             enableImageTypes: 'Backdrop,Logo,Banner',
           )
           .timeout(const Duration(seconds: 15));
 
-      final windowItems = windowResponse['Items'] as List? ?? [];
-      final rawItems = windowItems.cast<Map<String, dynamic>>().toList();
-
-      // Shuffle locally to provide a fresh random feel on every launch
+      final rawItems = (response['Items'] as List? ?? [])
+          .cast<Map<String, dynamic>>()
+          .toList();
+      // A server that ignores Random hands back its own order, so the pool is
+      // shuffled again before the selector takes its slides.
       rawItems.shuffle(_random);
       return rawItems;
     } on TimeoutException {
@@ -436,6 +468,64 @@ class MediaBarRepository {
     }
   }
 
+  /// Recently released the way the home row reads it in Episode or Season
+  /// mode: series by their latest episode or season rather than their first
+  /// air date. Movies, when the type allows them, come as before.
+  Future<List<Map<String, dynamic>>> _fetchRecentlyReleasedByChild(
+    String childType,
+    List<String>? itemTypes,
+    int limit, {
+    String? parentId,
+    bool? hideWatched,
+  }) async {
+    Future<List<Map<String, dynamic>>> released(
+      List<String> types,
+      int limit,
+    ) async {
+      final response = await _client.itemsApi
+          .getRecentlyReleasedItems(
+            includeItemTypes: types,
+            parentId: parentId,
+            recursive: true,
+            limit: limit,
+            fields: _fields,
+            enableImageTypes: 'Backdrop,Logo,Banner',
+            hideWatched: hideWatched,
+          )
+          .timeout(const Duration(seconds: 15));
+      return (response['Items'] as List? ?? []).cast<Map<String, dynamic>>();
+    }
+
+    Future<List<Map<String, dynamic>>> latestSeries() async {
+      // Several episodes or seasons share a series, so more are read to end up
+      // with as many series as the other sources give.
+      const firstLimit = _poolSize * 4;
+      final children = await released([childType], firstLimit);
+      // A collection lists its shows but not their seasons or episodes, so it
+      // keeps its series.
+      if (children.isEmpty) return released(const ['Series'], _poolSize);
+      var seriesIds = _seriesIdsOf(children);
+      // One show can fill the whole first read, so a short answer is read
+      // again at the home row's ceiling. A failed retry keeps the first one.
+      if (seriesIds.length < limit && children.length >= firstLimit) {
+        try {
+          seriesIds = _seriesIdsOf(await released([childType], 500));
+        } catch (_) {}
+      }
+      return _fetchSeries(seriesIds);
+    }
+
+    final batches = await Future.wait([
+      latestSeries(),
+      if (itemTypes == null || itemTypes.contains('Movie'))
+        released(const ['Movie'], _poolSize),
+    ]);
+    final items = batches.expand((batch) => batch);
+    return (hideWatched ?? false)
+        ? items.where((item) => !isRawItemWatchedForRecentRow(item)).toList()
+        : items.toList();
+  }
+
   /// The newest titles a dated source offers, ordered and cut off the same way
   /// the matching home row does, so the two surfaces agree on what recent
   /// means.
@@ -446,6 +536,28 @@ class MediaBarRepository {
     String? parentId,
   }) async {
     try {
+      final hideWatched = _prefs.containsPreference(
+            UserPreferences.hideWatchedInRecentRows,
+          )
+          ? _prefs.get(UserPreferences.hideWatchedInRecentRows)
+          : null;
+      final tv = itemTypes == null || itemTypes.contains('Series');
+      if (sourceType == UserPreferences.mediaBarSourceRecentlyReleased && tv) {
+        final childType = recentlyReleasedItemTypesFor(
+          'tvshows',
+          seriesType: () =>
+              _prefs.get(UserPreferences.recentlyReleasedSeriesType),
+        )!.single;
+        if (childType != 'Series') {
+          return await _fetchRecentlyReleasedByChild(
+            childType,
+            itemTypes,
+            limit,
+            parentId: parentId,
+            hideWatched: hideWatched,
+          );
+        }
+      }
       final response =
           sourceType == UserPreferences.mediaBarSourceRecentlyReleased
           ? await _client.itemsApi
@@ -456,11 +568,14 @@ class MediaBarRepository {
                   limit: _poolSize,
                   fields: _fields,
                   enableImageTypes: 'Backdrop,Logo,Banner',
+                  hideWatched: hideWatched,
                 )
                 .timeout(const Duration(seconds: 15))
           : await _client.itemsApi
                 .getLatestItems(
-                  includeItemTypes: itemTypes,
+                  // Jellyfin answers a Series filter here with nothing, so TV
+                  // is read the way the home row reads it.
+                  includeItemTypes: tv ? null : itemTypes,
                   parentId: parentId,
                   limit: _poolSize,
                   fields: _fields,
@@ -468,8 +583,15 @@ class MediaBarRepository {
                 )
                 .timeout(const Duration(seconds: 15));
 
-      final rawItems = response['Items'] as List? ?? [];
-      return rawItems.cast<Map<String, dynamic>>();
+      var rawItems = (response['Items'] as List? ?? [])
+          .cast<Map<String, dynamic>>();
+      if (tv && sourceType == UserPreferences.mediaBarSourceRecentlyAdded) {
+        rawItems = await _withSeries(rawItems, itemTypes);
+      }
+      if (!(hideWatched ?? false)) return rawItems;
+      return rawItems
+          .where((item) => !isRawItemWatchedForRecentRow(item))
+          .toList();
     } catch (error) {
       final statusCode = error is DioException
           ? (error.response?.statusCode ?? 0)
@@ -479,6 +601,270 @@ class MediaBarRepository {
       }
       return _fetchItemsFromFallbackSource(itemTypes, limit, parentId: parentId);
     }
+  }
+
+  bool get _isNewReleaseSource =>
+      _prefs.get(UserPreferences.mediaBarSourceType) ==
+      UserPreferences.mediaBarSourceNewReleases;
+
+  static const _seriesKinds = {
+    UserPreferences.mediaBarNewSeries,
+    UserPreferences.mediaBarNewSeason,
+    UserPreferences.mediaBarNewEpisodes,
+  };
+
+  Set<String> get _newReleaseKinds => mediaBarNewReleaseKindsOf(
+    _prefs.get(UserPreferences.mediaBarNewReleaseKinds),
+  );
+
+  /// New series and new movies, as the content type allows. The movies are
+  /// only the newest here: [_newMovies] applies the window once the pool is
+  /// in.
+  Future<List<Map<String, dynamic>>> _fetchNewReleases(
+    List<String>? itemTypes,
+    int limit, {
+    String? parentId,
+  }) async {
+    final batches = await Future.wait([
+      _fetchNewReleaseSeries(itemTypes, limit, parentId: parentId),
+      if (itemTypes == null || itemTypes.contains('Movie'))
+        _fetchNewReleaseMovies(parentId: parentId),
+    ]);
+    return batches.expand((batch) => batch).toList();
+  }
+
+  /// Series with episodes that aired within the window, newest first. A series'
+  /// own date is its first season's, so the episodes are asked for and brought
+  /// back to their series.
+  Future<List<Map<String, dynamic>>> _fetchNewReleaseSeries(
+    List<String>? itemTypes,
+    int limit, {
+    String? parentId,
+  }) async {
+    // A movie library, or movies only. Nothing here, so a movie library doesn't
+    // add random movies next to the new series. If every library is empty, the
+    // bar falls back to random titles.
+    if (itemTypes != null && !itemTypes.contains('Series')) return const [];
+    try {
+      final episodes = await _recentEpisodes(parentId: parentId, limit: 300);
+      return await _fetchSeries(_seriesIdsOf(episodes));
+    } catch (error) {
+      // A server that fails falls back to random titles, so the bar doesn't
+      // vanish as if nothing aired.
+      final statusCode = error is DioException
+          ? (error.response?.statusCode ?? 0)
+          : 0;
+      if (statusCode == 401 || statusCode == 403) {
+        return const <Map<String, dynamic>>[];
+      }
+      return _fetchItems(itemTypes, limit, parentId: parentId, random: true);
+    }
+  }
+
+  /// The series [children] belong to, in their order, up to [_poolSize]. Silo
+  /// lists no seasons and answers a season request with the series themselves.
+  static List<String> _seriesIdsOf(List<Map<String, dynamic>> children) {
+    final ids = <String>[];
+    for (final child in children) {
+      final id = (child['Type'] == 'Series' ? child['Id'] : child['SeriesId'])
+          ?.toString();
+      if (id == null || ids.contains(id)) continue;
+      ids.add(id);
+      if (ids.length >= _poolSize) break;
+    }
+    return ids;
+  }
+
+  /// The series in [ids] order, since a server can answer an id lookup in its
+  /// own order and the bar keeps the newest first.
+  Future<List<Map<String, dynamic>>> _fetchSeries(List<String> ids) async {
+    if (ids.isEmpty) return const [];
+    final response = await _client.itemsApi
+        .getItems(
+          ids: ids,
+          fields: _fields,
+          enableTotalRecordCount: false,
+          enableImageTypes: 'Backdrop,Logo,Banner',
+        )
+        .timeout(const Duration(seconds: 15));
+    final items = (response['Items'] as List? ?? [])
+        .cast<Map<String, dynamic>>()
+        .toList();
+    final rank = {for (var i = 0; i < ids.length; i++) ids[i]: i};
+    int rankOf(Map<String, dynamic> item) =>
+        rank[item['Id']?.toString()] ?? ids.length;
+    return items..sort((a, b) => rankOf(a).compareTo(rankOf(b)));
+  }
+
+  /// [items] with each episode or season swapped for its series and anything
+  /// outside [itemTypes] left out, in the server's order.
+  Future<List<Map<String, dynamic>>> _withSeries(
+    List<Map<String, dynamic>> items,
+    List<String>? itemTypes,
+  ) async {
+    final series = {
+      for (final item in await _fetchSeries(_seriesIdsOf(items)))
+        item['Id']: item,
+    };
+    final out = <Map<String, dynamic>>{};
+    for (final item in items) {
+      final entry = switch (item['Type']) {
+        'Series' => series[item['Id']],
+        'Season' || 'Episode' => series[item['SeriesId']],
+        _ => item,
+      };
+      if (entry != null && (itemTypes?.contains(entry['Type']) ?? true)) {
+        out.add(entry);
+      }
+    }
+    return out.toList();
+  }
+
+  /// The newest movies released within the window, newest first.
+  Future<List<Map<String, dynamic>>> _fetchNewReleaseMovies({
+    String? parentId,
+  }) async {
+    final days = _prefs.get(UserPreferences.mediaBarNewMovieDays);
+    // Seeded from the server's own choice (Silo's home.hide_watched_items
+    // included) when the user configuration loads.
+    final hideWatched = _prefs.get(UserPreferences.hideWatchedInRecentRows);
+    try {
+      // shortcut: getItems has no upper date bound, so a movie dated in the
+      // future can take a pool slot before it's dropped. The recently
+      // released call caps at today but skips collections on Silo. Add a max
+      // date to getItems on every backend if this ever matters.
+      final response = await _client.itemsApi
+          .getItems(
+            parentId: parentId,
+            includeItemTypes: const ['Movie'],
+            recursive: true,
+            collapseBoxSetItems: false,
+            sortBy: 'PremiereDate',
+            sortOrder: 'Descending',
+            minPremiereDate: DateTime.now().subtract(Duration(days: days)),
+            filters: hideWatched ? const ['IsUnplayed'] : null,
+            limit: _poolSize,
+            fields: _fields,
+            enableTotalRecordCount: false,
+            enableImageTypes: 'Backdrop,Logo,Banner',
+          )
+          .timeout(const Duration(seconds: 15));
+      return (response['Items'] as List? ?? []).cast<Map<String, dynamic>>();
+    } catch (_) {
+      return const <Map<String, dynamic>>[];
+    }
+  }
+
+  /// The new movies among [items], by id. With the tagline off, it's dropped
+  /// here so the label stays on its own.
+  Map<String, MediaBarNewReleaseInfo> _newMovies(
+    Iterable<Map<String, dynamic>> items,
+  ) {
+    final now = DateTime.now();
+    final days = _prefs.get(UserPreferences.mediaBarNewMovieDays);
+    final tagline = _prefs.get(UserPreferences.mediaBarNewMovieDetail);
+    return {
+      for (final item in items)
+        if (item['Id']?.toString() case final id?)
+          if (mediaBarNewMovieOf(item, days: days, now: now)
+              case final release?)
+            id: tagline
+                ? release
+                : const MediaBarNewReleaseInfo(
+                    kind: MediaBarNewRelease.newMovie,
+                  ),
+    };
+  }
+
+  /// Episodes under [parentId] that aired within the window, newest first.
+  /// The server may ignore the date floor or list episodes it only knows from
+  /// metadata, so [mediaBarNewReleaseOf] checks every one again.
+  Future<List<Map<String, dynamic>>> _recentEpisodes({
+    String? parentId,
+    required int limit,
+  }) async {
+    final days = _prefs.get(UserPreferences.mediaBarNewReleaseDays);
+    final response = await _client.itemsApi
+        .getItems(
+          parentId: parentId,
+          includeItemTypes: const ['Episode'],
+          recursive: true,
+          sortBy: 'PremiereDate',
+          sortOrder: 'Descending',
+          minPremiereDate: DateTime.now().subtract(Duration(days: days)),
+          limit: limit,
+          enableTotalRecordCount: false,
+        )
+        .timeout(const Duration(seconds: 15));
+    final now = DateTime.now();
+    return (response['Items'] as List? ?? [])
+        .cast<Map<String, dynamic>>()
+        .where((episode) => isRecentlyAiredEpisode(episode, now: now, days: days))
+        .toList();
+  }
+
+  /// Every episode of a season, aired or not, to tell a season released at once
+  /// from one whose last few episodes came out together.
+  Future<List<Map<String, dynamic>>> _seasonEpisodes(String seasonId) async {
+    final response = await _client.itemsApi
+        .getItems(
+          parentId: seasonId,
+          includeItemTypes: const ['Episode'],
+          recursive: true,
+          limit: 200,
+          enableTotalRecordCount: false,
+        )
+        .timeout(const Duration(seconds: 15));
+    return (response['Items'] as List? ?? []).cast<Map<String, dynamic>>();
+  }
+
+  /// What aired lately for each series slide on the server, by item id. Asked
+  /// for once the bar shows, so a slow server only holds back the labels.
+  Future<Map<String, MediaBarNewReleaseInfo>> loadNewReleases(
+    List<MediaBarSlideItem> slides,
+  ) async {
+    final kinds = _newReleaseKinds;
+    // With no series label wanted, the series aren't asked about at all.
+    if (!_prefs.get(UserPreferences.mediaBarNewReleaseBanner) ||
+        !kinds.any(_seriesKinds.contains)) {
+      return const {};
+    }
+    final days = _prefs.get(UserPreferences.mediaBarNewReleaseDays);
+    final now = DateTime.now();
+    final releases = <String, MediaBarNewReleaseInfo>{};
+    await mapBounded(
+      slides
+          .where((slide) => !slide.isExternal && slide.itemType == 'Series')
+          .toList(),
+      _sourceConcurrency,
+      (series) async {
+        try {
+          final recent = await _recentEpisodes(
+            parentId: series.itemId,
+            limit: 100,
+          );
+          // Only a season with several recent episodes on one day can have
+          // come out at once, so only then is the whole season fetched.
+          final seasonId = mediaBarSeasonToCheck(recent, now: now, days: days);
+          final release = mediaBarNewReleaseOf(
+            recent,
+            latestSeason: seasonId == null
+                ? null
+                : await _seasonEpisodes(seasonId),
+            now: now,
+            days: days,
+          );
+          if (release != null &&
+              kinds.contains(mediaBarNewReleaseKindName(release.kind))) {
+            releases[series.itemId] = release;
+          }
+        } catch (_) {
+          // A series that can't be asked about just goes without a label.
+        }
+        return null;
+      },
+    );
+    return releases;
   }
 
   Future<List<Map<String, dynamic>>> _fetchItemsFromFallbackSource(
@@ -508,6 +894,7 @@ class MediaBarRepository {
             sortBy: 'SortName',
             sortOrder: 'Ascending',
             recursive: true,
+            collapseBoxSetItems: false,
             parentId: parentId,
             limit: reducedLimit,
             fields: _fields,
@@ -774,8 +1161,162 @@ class MediaBarRepository {
       remoteTrailers:
           (data['RemoteTrailers'] as List?)?.cast<Map<String, dynamic>>() ??
           const [],
+      childCount: (data['ChildCount'] as num?)?.toInt(),
+      isFavorite: (data['UserData'] as Map?)?['IsFavorite'] == true,
     );
   }
+}
+
+/// The fewest episodes a season released at once has. A two episode premiere is
+/// still a season aired week by week.
+const _seasonDropEpisodes = 3;
+
+/// An episode that is really on the server and aired within the last [days].
+@visibleForTesting
+bool isRecentlyAiredEpisode(
+  Map<String, dynamic> episode, {
+  required DateTime now,
+  required int days,
+}) {
+  // A Virtual episode is one the server only knows from metadata.
+  if (episode['LocationType'] == 'Virtual') return false;
+  final aired = DateTime.tryParse(episode['PremiereDate'] as String? ?? '');
+  if (aired == null) return false;
+  return !aired.isAfter(now) && !aired.isBefore(now.subtract(Duration(days: days)));
+}
+
+int _seasonOf(Map<String, dynamic> episode) =>
+    (episode['ParentIndexNumber'] as num?)?.toInt() ?? 0;
+
+/// When an episode aired. Only called on episodes that passed
+/// [isRecentlyAiredEpisode], so the date is there.
+DateTime _airedAt(Map<String, dynamic> episode) =>
+    DateTime.parse(episode['PremiereDate'] as String).toUtc();
+
+/// The air day of an episode in UTC, or null when it has no air date.
+String? _airDay(Map<String, dynamic> episode) {
+  final aired = DateTime.tryParse(episode['PremiereDate'] as String? ?? '');
+  if (aired == null) return null;
+  final day = aired.toUtc();
+  return '${day.year}-${day.month}-${day.day}';
+}
+
+/// The latest season's id when several of its recent episodes share an air
+/// day, which is the only case worth fetching the whole season for.
+@visibleForTesting
+String? mediaBarSeasonToCheck(
+  List<Map<String, dynamic>> recentEpisodes, {
+  required DateTime now,
+  required int days,
+}) {
+  final aired = [
+    for (final episode in recentEpisodes)
+      if (isRecentlyAiredEpisode(episode, now: now, days: days)) episode,
+  ];
+  if (aired.isEmpty) return null;
+
+  final latestSeason = aired.map(_seasonOf).reduce(math.max);
+  final perDay = <String, int>{};
+  for (final episode in aired.where((e) => _seasonOf(e) == latestSeason)) {
+    final day = _airDay(episode)!;
+    perDay[day] = (perDay[day] ?? 0) + 1;
+  }
+  if (!perDay.values.any((count) => count >= _seasonDropEpisodes)) return null;
+  return aired
+      .firstWhere((e) => _seasonOf(e) == latestSeason)['SeasonId']
+      ?.toString();
+}
+
+/// What aired lately for one series. [recentEpisodes] are the ones aired within
+/// the window. [latestSeason] holds every episode of the latest season, when
+/// [mediaBarSeasonToCheck] asked for it. A season whose episodes on the server
+/// all came out on one day was released at once, the way a streaming service
+/// drops one. Anything else is new episodes, a split season's second part
+/// included.
+@visibleForTesting
+MediaBarNewReleaseInfo? mediaBarNewReleaseOf(
+  List<Map<String, dynamic>> recentEpisodes, {
+  List<Map<String, dynamic>>? latestSeason,
+  required DateTime now,
+  required int days,
+}) {
+  final aired = [
+    for (final episode in recentEpisodes)
+      if (isRecentlyAiredEpisode(episode, now: now, days: days)) episode,
+  ];
+  if (aired.isEmpty) return null;
+
+  if (latestSeason != null) {
+    final present = [
+      for (final episode in latestSeason)
+        if (episode['LocationType'] != 'Virtual') episode,
+    ];
+    final airDays = present.map(_airDay).toSet();
+    if (present.length >= _seasonDropEpisodes &&
+        airDays.length == 1 &&
+        airDays.single != null) {
+      final season = _seasonOf(present.first);
+      return MediaBarNewReleaseInfo(
+        kind: season <= 1
+            ? MediaBarNewRelease.newSeries
+            : MediaBarNewRelease.newSeason,
+        season: season,
+      );
+    }
+  }
+
+  final season = aired.map(_seasonOf).reduce(math.max);
+  final inSeason = [
+    for (final episode in aired)
+      if (_seasonOf(episode) == season) episode,
+  ]..sort((a, b) => _airedAt(a).compareTo(_airedAt(b)));
+  final latest = inSeason.last;
+
+  return MediaBarNewReleaseInfo(
+    kind: MediaBarNewRelease.newEpisodes,
+    season: season,
+    episode: (latest['IndexNumber'] as num?)?.toInt(),
+  );
+}
+
+/// The label kinds picked in settings, from their stored comma list.
+Set<String> mediaBarNewReleaseKindsOf(String stored) =>
+    stored.split(',').map((s) => s.trim()).where((s) => s.isNotEmpty).toSet();
+
+/// The settings name of [kind], as stored in the kinds list.
+String mediaBarNewReleaseKindName(MediaBarNewRelease kind) => switch (kind) {
+  MediaBarNewRelease.newSeries => UserPreferences.mediaBarNewSeries,
+  MediaBarNewRelease.newSeason => UserPreferences.mediaBarNewSeason,
+  MediaBarNewRelease.newEpisodes => UserPreferences.mediaBarNewEpisodes,
+  MediaBarNewRelease.newMovie => UserPreferences.mediaBarNewMovie,
+};
+
+/// Why [item] is a new movie, or null when it isn't one: it came out within
+/// the last [days].
+@visibleForTesting
+MediaBarNewReleaseInfo? mediaBarNewMovieOf(
+  Map<String, dynamic> item, {
+  required int days,
+  required DateTime now,
+}) {
+  if (item['Type'] != 'Movie') return null;
+  final released = DateTime.tryParse(item['PremiereDate'] as String? ?? '');
+  if (released == null ||
+      released.isAfter(now) ||
+      released.isBefore(now.subtract(Duration(days: days)))) {
+    return null;
+  }
+  // Jellyfin only keeps taglines in its metadata language, so there's never
+  // an English one standing in for a missing French one.
+  final tagline = (item['Taglines'] as List?)
+      ?.whereType<String>()
+      .map((line) => line.trim())
+      .where((line) => line.isNotEmpty)
+      .firstOrNull;
+  return MediaBarNewReleaseInfo(
+    kind: MediaBarNewRelease.newMovie,
+    tagline: tagline,
+  );
 }
 
 // A mixed library names no collection type, so the bar takes it for either

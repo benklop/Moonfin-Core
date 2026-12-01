@@ -11,6 +11,9 @@ import '../../../data/models/aggregated_item.dart';
 import '../../../data/offline/connectivity_aware_media_server_client.dart';
 import '../../../data/offline/offline_catalog.dart';
 import '../../../data/repositories/item_mutation_repository.dart';
+import '../../../data/services/media_server_client_factory.dart';
+import '../../../data/services/user_data_sync.dart';
+import '../../../data/utils/merged_copies.dart';
 import '../../../util/signed_in_server_features.dart';
 import '../../../util/server_url.dart';
 import '../../../l10n/app_localizations.dart';
@@ -19,12 +22,16 @@ import '../../../preference/preference_constants.dart';
 import '../../../preference/user_preferences.dart';
 import '../../../util/home_refresh_helper.dart';
 import '../../../util/item_watch_state.dart';
+import '../../../data/services/item_membership_service.dart';
 import '../../navigation/destinations.dart';
 import '../add_to_collection_dialog.dart';
 import '../add_to_playlist_dialog.dart';
+import '../remove_from_collection_dialog.dart';
+import '../remove_from_playlist_dialog.dart';
 import '../adaptive/adaptive_dialog.dart';
 import '../change_artwork_dialog.dart';
 import '../identify_dialog.dart';
+import '../merged_copy_picker.dart';
 import '../overlay_sheet.dart';
 
 class ItemContextAction {
@@ -80,7 +87,9 @@ bool canPlayFromServer(AggregatedItem item) =>
 /// server can do that (Emby), or clears the progress that keeps it there where
 /// it can't. Audio always resets, because an audiobook library's Continue row
 /// falls back to an IsResumable query that ignores Emby's flag. A failed
-/// server call resets nothing.
+/// server call resets nothing. A watched item (a rewatch stopped part way)
+/// keeps its watched state and play count: the only reset Jellyfin offers is
+/// marking it unwatched, so the caller's hide on this device is all it gets.
 Future<void> _hideFromResumeOrReset(
   ItemMutationRepository mutations,
   AggregatedItem item,
@@ -92,9 +101,78 @@ Future<void> _hideFromResumeOrReset(
       return;
     }
   }
+  if (item.isPlayed) return;
   try {
     await mutations.setPlayed(item.id, isPlayed: false);
   } catch (_) {}
+}
+
+/// The types that get the play, watched, playlist and collection actions.
+bool isContextMediaType(String? type) =>
+    type == 'Movie' ||
+    type == 'Episode' ||
+    type == 'Series' ||
+    type == 'Season' ||
+    type == 'Audio' ||
+    type == 'MusicAlbum' ||
+    type == 'BoxSet';
+
+/// Marks [item] watched or a favorite on every server that holds it and names
+/// the servers that refused. A title only one server holds takes the usual
+/// path and fails the way it always has.
+Future<void> _changeEveryCopy(
+  BuildContext context,
+  AggregatedItem item, {
+  bool? played,
+  bool? favorite,
+}) async {
+  final copies = copiesOf(item);
+  final factory = GetIt.instance<MediaServerClientFactory>();
+  if (copies.length == 1) {
+    final mutations = ItemMutationRepository(
+      factory.clientForServerOrActive(item.serverId),
+    );
+    return played != null
+        ? mutations.setPlayed(item.id, isPlayed: played)
+        : mutations.setFavorite(item.id, isFavorite: favorite!);
+  }
+  // The shared user data is keyed by item id alone, and another server can
+  // use a copy's id for a different title. So every server is asked directly
+  // and only the card's own entry changes.
+  final refused = <String>[];
+  for (final copy in copies) {
+    final api = factory.clientForServerOrActive(copy.serverId).userLibraryApi;
+    try {
+      await switch ((played, favorite)) {
+        (true, _) => api.markPlayed(copy.id),
+        (false, _) => api.unmarkPlayed(copy.id),
+        (_, true) => api.markFavorite(copy.id),
+        _ => api.unmarkFavorite(copy.id),
+      };
+    } catch (_) {
+      refused.add(mergedServerName(copy.serverId));
+    }
+  }
+  if (refused.length < copies.length) {
+    userDataSync.publish(
+      item.id,
+      played != null
+          ? {
+              'Played': played,
+              'PlayedPercentage': null,
+              'PlaybackPositionTicks': 0,
+            }
+          : {'IsFavorite': favorite},
+    );
+  }
+  if (refused.isEmpty || !context.mounted) return;
+  ScaffoldMessenger.of(context).showSnackBar(
+    SnackBar(
+      content: Text(
+        AppLocalizations.of(context).mergedCopiesNotChanged(refused.join(', ')),
+      ),
+    ),
+  );
 }
 
 List<ItemContextAction> contextActionsFor(
@@ -103,6 +181,8 @@ List<ItemContextAction> contextActionsFor(
   VoidCallback? onChanged,
   CollectionRemovalContext? collectionRemoval,
   bool isContinueWatchingOrNextUp = false,
+  List<ItemPlaylistMembership>? playlistMemberships,
+  List<ItemCollectionMembership>? collectionMemberships,
 }) {
   final l10n = AppLocalizations.of(context);
   final mutations = GetIt.instance<ItemMutationRepository>();
@@ -111,7 +191,7 @@ List<ItemContextAction> contextActionsFor(
   final isAdminUser = currentUser?.isAdministrator ?? false;
   final isSameServerItem = currentUser?.serverId == item.serverId;
   final requiresCollectionPermission =
-      client.serverType == ServerType.jellyfin && isSameServerItem;
+      client.features.collectionsNeedPermission && isSameServerItem;
   final canManageCollections =
       !requiresCollectionPermission ||
       currentUser?.canManageCollections == true ||
@@ -134,14 +214,7 @@ List<ItemContextAction> contextActionsFor(
   final actions = <ItemContextAction>[];
   final type = item.type;
 
-  final isMediaType =
-      type == 'Movie' ||
-      type == 'Episode' ||
-      type == 'Series' ||
-      type == 'Season' ||
-      type == 'Audio' ||
-      type == 'MusicAlbum' ||
-      type == 'BoxSet';
+  final isMediaType = isContextMediaType(type);
 
   if (isMediaType) {
     final prefs = GetIt.instance<UserPreferences>();
@@ -157,12 +230,16 @@ List<ItemContextAction> contextActionsFor(
         label: l10n.goToDetailsScreen,
         onSelect: () async {
           if (!context.mounted) return;
-          context.push(
-            Destinations.itemOrPhoto(
-              item.id,
-              serverId: item.serverId,
-              type: item.type,
-              channelId: item.channelId,
+          await openPickedCopy(
+            context,
+            item,
+            (copy) => context.push(
+              Destinations.itemOrPhoto(
+                copy.id,
+                serverId: copy.serverId,
+                type: copy.type,
+                channelId: copy.channelId,
+              ),
             ),
           );
         },
@@ -176,8 +253,12 @@ List<ItemContextAction> contextActionsFor(
         label: watchStateOf(item).hasProgress ? l10n.resume : l10n.play,
         onSelect: () async {
           if (!context.mounted) return;
-          context.push(
-            Destinations.item(item.id, serverId: item.serverId, autoPlay: true),
+          await openPickedCopy(
+            context,
+            item,
+            (copy) => context.push(
+              Destinations.item(copy.id, serverId: copy.serverId, autoPlay: true),
+            ),
           );
         },
       ));
@@ -205,14 +286,15 @@ List<ItemContextAction> contextActionsFor(
           ? l10n.contextMenuMarkUnwatched
           : l10n.contextMenuMarkWatched,
       onSelect: () async {
-        await mutations.setPlayed(item.id, isPlayed: !item.isPlayed);
+        await _changeEveryCopy(context, item, played: !item.isPlayed);
         onChanged?.call();
       },
     ));
 
+    // A watched item with a resume point (a rewatch stopped part way) sits in
+    // Continue Watching too, so it gets the hide as well.
     final hasProgress = item.playbackPositionTicks != null &&
-        item.playbackPositionTicks! > 0 &&
-        !item.isPlayed;
+        item.playbackPositionTicks! > 0;
     if (hasProgress) {
       actions.add(ItemContextAction(
         icon: Icons.visibility_off_outlined,
@@ -268,7 +350,7 @@ List<ItemContextAction> contextActionsFor(
           ? l10n.contextMenuRemoveFromFavorites
           : l10n.contextMenuAddToFavorites,
       onSelect: () async {
-        await mutations.setFavorite(item.id, isFavorite: !item.isFavorite);
+        await _changeEveryCopy(context, item, favorite: !item.isFavorite);
         onChanged?.call();
       },
     ));
@@ -304,6 +386,24 @@ List<ItemContextAction> contextActionsFor(
             onChanged: onChanged,
           ),
         ));
+      } else if (collectionMemberships != null &&
+          collectionMemberships.isNotEmpty) {
+        actions.add(ItemContextAction(
+          icon: Icons.playlist_remove,
+          label: l10n.contextMenuRemoveFromCollection,
+          onSelect: () async {
+            if (!context.mounted) return;
+            final removed = await RemoveFromCollectionDialog.show(
+              context,
+              item: item,
+              collections: collectionMemberships,
+              serverId: item.serverId,
+            );
+            if (removed == true) {
+              onChanged?.call();
+            }
+          },
+        ));
       }
     }
 
@@ -324,6 +424,25 @@ List<ItemContextAction> contextActionsFor(
           }
         },
       ));
+
+      if (playlistMemberships != null && playlistMemberships.isNotEmpty) {
+        actions.add(ItemContextAction(
+          icon: Icons.playlist_remove,
+          label: l10n.removeFromPlaylist,
+          onSelect: () async {
+            if (!context.mounted) return;
+            final removed = await RemoveFromPlaylistDialog.show(
+              context,
+              item: item,
+              playlists: playlistMemberships,
+              serverId: item.serverId,
+            );
+            if (removed == true) {
+              onChanged?.call();
+            }
+          },
+        ));
+      }
     }
 
     if (isAdminUser) {

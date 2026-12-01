@@ -22,15 +22,19 @@ class VoiceSearchController extends ChangeNotifier {
   VoiceSearchController({stt.SpeechToText? speechToText})
     : _speechToText = speechToText ?? stt.SpeechToText();
 
-  /// Linux and tvOS have no speech recognizer for the plugin to use.
+  /// Linux and tvOS have no speech recognizer for the plugin to use, and a
+  /// Fire TV keeps its remote's microphone for Alexa.
   static bool get isSupported =>
-      !PlatformDetection.isLinux && !PlatformDetection.isAppleTV;
+      !PlatformDetection.isLinux &&
+      !PlatformDetection.isAppleTV &&
+      !PlatformDetection.isFireTv;
 
   final stt.SpeechToText _speechToText;
   VoidCallback? _onListenError;
 
   bool _isListening = false;
   bool _isInitializing = false;
+  bool _isStarting = false;
   bool _isReady = false;
   String? _lastErrorCode;
   bool _lastErrorPermanent = false;
@@ -60,10 +64,30 @@ class VoiceSearchController extends ChangeNotifier {
     required VoiceSearchTextListener onText,
     VoidCallback? onError,
   }) async {
-    if (_isListening) {
+    // A second tap before the first listen has started would hand the plugin
+    // two overlapping listen calls. On macOS each one builds its own audio
+    // engine on a separate thread and the second frees the first's input node
+    // while it is still being read, which crashes the app.
+    if (_isListening || _isStarting) {
       return VoiceSearchStartResult.listeningStarted;
     }
+    _isStarting = true;
+    try {
+      return await _startListening(
+        localeCode: localeCode,
+        onText: onText,
+        onError: onError,
+      );
+    } finally {
+      _isStarting = false;
+    }
+  }
 
+  Future<VoiceSearchStartResult> _startListening({
+    required String localeCode,
+    required VoiceSearchTextListener onText,
+    VoidCallback? onError,
+  }) async {
     _lastErrorCode = null;
     _lastErrorPermanent = false;
     _permissionDenied = false;

@@ -1,10 +1,11 @@
 import 'package:dio/dio.dart';
 import 'package:server_core/server_core.dart'
-    show ImageType, MetadataRefreshMode, UserPolicy;
+    show ImageType, MetadataRefreshMode, UserConfiguration, UserPolicy;
 import 'package:server_plex/src/api/plex_admin_items_api.dart';
 import 'package:server_plex/src/api/plex_apis.dart';
 import 'package:server_plex/src/api/plex_items_api.dart';
 import 'package:server_plex/src/api/plex_trickplay_api.dart';
+import 'package:server_plex/src/plex_item_mapper.dart' show plexSectionPrefix;
 import 'package:test/test.dart';
 
 class _FakeServer extends Interceptor {
@@ -34,6 +35,13 @@ class _FakeServer extends Interceptor {
     );
   return (dio, requests);
 }
+
+Map<String, dynamic> _episode(String key, String title, [String? aired]) => {
+  'ratingKey': key,
+  'type': 'episode',
+  'title': title,
+  'originallyAvailableAt': ?aired,
+};
 
 void main() {
   test(
@@ -82,6 +90,72 @@ void main() {
 
     expect(requests.single.path, '/library/metadata/22999/children');
     expect(requests.single.queryParameters.containsKey('sort'), isFalse);
+  });
+
+  test('a list asked for provider ids gets them', () async {
+    final (dio, requests) = _recordingDio({
+      'Metadata': [
+        {
+          'ratingKey': '7',
+          'type': 'movie',
+          'title': 'The Ledger of the Tides',
+          'Guid': [
+            {'id': 'tmdb://1005'},
+            {'id': 'imdb://tt9000002'},
+          ],
+        },
+      ],
+    });
+    final api = PlexItemsApi(dio);
+
+    final listed = await api.getItems(
+      parentId: 'section-1',
+      includeItemTypes: ['Movie'],
+      fields: 'SortName,ProviderIds',
+    );
+    await api.getItems(ids: ['7', '8'], fields: 'ProviderIds');
+    await api.getItems(parentId: 'section-1', includeItemTypes: ['Movie']);
+    await api.getItems(ids: ['7'], fields: 'UserData');
+
+    expect(requests[0].queryParameters['includeGuids'], 1);
+    expect(requests[1].path, '/library/metadata/7,8');
+    expect(requests[1].queryParameters['includeGuids'], 1);
+    expect(requests[2].queryParameters.containsKey('includeGuids'), isFalse);
+    expect(requests[3].queryParameters.containsKey('includeGuids'), isFalse);
+    final item = (listed['Items'] as List).single as Map;
+    expect(item['ProviderIds'], {'Tmdb': '1005', 'Imdb': 'tt9000002'});
+  });
+
+  test("a library's latest items get provider ids only when asked", () async {
+    final (dio, requests) = _recordingDio({
+      'Metadata': [
+        {
+          'ratingKey': '7',
+          'type': 'movie',
+          'title': 'The Ledger of the Tides',
+          'Guid': [
+            {'id': 'tmdb://1005'},
+          ],
+        },
+      ],
+    });
+    final api = PlexItemsApi(dio);
+
+    final latest = await api.getLatestItems(
+      parentId: 'section-1',
+      limit: 5,
+      fields: 'DateCreated,ProviderIds',
+    );
+    await api.getLatestItems(parentId: 'section-1', fields: 'DateCreated');
+    await api.getLatestItems(parentId: 'section-1');
+
+    expect(requests[0].path, '/library/sections/1/recentlyAdded');
+    expect(requests[0].queryParameters['includeGuids'], 1);
+    expect(requests[0].queryParameters['X-Plex-Container-Size'], 5);
+    expect(requests[1].queryParameters.containsKey('includeGuids'), isFalse);
+    expect(requests[2].queryParameters.containsKey('includeGuids'), isFalse);
+    final item = (latest['Items'] as List).single as Map;
+    expect(item['ProviderIds'], {'Tmdb': '1005'});
   });
 
   test('a search across libraries keeps only titles that match', () async {
@@ -321,6 +395,7 @@ void main() {
       expect(user.id, 'account');
       expect(user.policy?.enableContentDownloading, allowSync);
       expect(user.policy?.enableAllFolders, isTrue);
+      expect(user.policy?.enableLiveTvManagement, isTrue);
     }
   });
 
@@ -387,6 +462,79 @@ void main() {
           401,
         ),
       ),
+    );
+  });
+
+  test('the user configuration is saved to the store and read back by user, '
+      'with Plex defaults until one is saved', () async {
+    final saved = <String, Map<String, dynamic>>{};
+    final PlexUserConfigurationStore store = (
+      read: (userId) => saved[userId],
+      write: (userId, json) async => saved[userId] = json,
+    );
+    final (dio, requests) = _recordingDio(const {});
+    var userId = 'owner';
+    final api = PlexUsersApi(dio, () => userId, (_) {}, configStore: store);
+
+    expect((await api.getUserConfiguration()).hidePlayedInLatest, isFalse);
+    await api.updateUserConfiguration(
+      const UserConfiguration(
+        orderedViews: ['plex-section-2', 'plex-section-1'],
+        myMediaExcludes: ['plex-section-3'],
+      ),
+    );
+    final config = await api.getUserConfiguration();
+    expect(config.orderedViews, ['plex-section-2', 'plex-section-1']);
+    expect(config.myMediaExcludes, ['plex-section-3']);
+
+    userId = 'home-member';
+    expect((await api.getUserConfiguration()).orderedViews, isEmpty);
+    expect(requests, isEmpty);
+  });
+
+  test('views follow the saved order, with the rest after in server order, '
+      'and leave out hidden libraries unless asked', () async {
+    final (dio, _) = _recordingDio({
+      'Directory': [
+        {'key': '1', 'title': 'Movies', 'type': 'movie'},
+        {'key': '2', 'title': 'TV Shows', 'type': 'show'},
+        {'key': '3', 'title': 'Docs', 'type': 'movie'},
+      ],
+    });
+    Future<List<Object?>> idsFor(
+      List<String> order, {
+      List<String> hidden = const [],
+      bool includeHidden = false,
+    }) async {
+      final response = await PlexUserViewsApi(
+        dio,
+        () async =>
+            UserConfiguration(orderedViews: order, myMediaExcludes: hidden),
+      ).getUserViews(includeHidden: includeHidden);
+      return [for (final view in response['Items'] as List) view['Id']];
+    }
+
+    expect(await idsFor(const []), [
+      '${plexSectionPrefix}1',
+      '${plexSectionPrefix}2',
+      '${plexSectionPrefix}3',
+      'livetv',
+    ]);
+    expect(await idsFor(['livetv', '${plexSectionPrefix}3']), [
+      'livetv',
+      '${plexSectionPrefix}3',
+      '${plexSectionPrefix}1',
+      '${plexSectionPrefix}2',
+    ]);
+    final hidden = ['${plexSectionPrefix}2'];
+    expect(await idsFor(const [], hidden: hidden), [
+      '${plexSectionPrefix}1',
+      '${plexSectionPrefix}3',
+      'livetv',
+    ]);
+    expect(
+      await idsFor(const [], hidden: hidden, includeHidden: true),
+      hasLength(4),
     );
   });
 
@@ -944,6 +1092,58 @@ void main() {
 
     expect(requests, isEmpty);
     expect(result['Items'], isEmpty);
+  });
+
+  test("a show's episodes since a date are read whole, then filtered and "
+      'paged', () async {
+    final (dio, requests) = _recordingDio({
+      'Metadata': [
+        _episode('1', 'Old', '2020-01-01'),
+        _episode('2', 'New', '2026-10-20'),
+        _episode('3', 'Newer', '2026-10-27'),
+        _episode('4', 'Undated'),
+      ],
+    });
+
+    final result = await PlexItemsApi(dio).getItems(
+      parentId: '17098',
+      includeItemTypes: ['Episode'],
+      recursive: true,
+      minPremiereDate: DateTime.utc(2026, 10, 4),
+      limit: 1,
+    );
+
+    final request = requests.single;
+    expect(request.path, '/library/metadata/17098/allLeaves');
+    expect(request.queryParameters, isNot(contains('X-Plex-Container-Size')));
+    expect((result['Items'] as List).map((item) => item['Name']), ['New']);
+    expect(result['TotalRecordCount'], 2);
+  });
+
+  test("a library's recent episodes keep Plex's paging and sort", () async {
+    final (dio, requests) = _recordingDio({
+      'totalSize': 900,
+      'Metadata': [
+        _episode('3', 'Newer', '2026-10-27'),
+        _episode('1', 'Old', '2020-01-01'),
+      ],
+    });
+
+    final result = await PlexItemsApi(dio).getItems(
+      parentId: 'section-2',
+      includeItemTypes: ['Episode'],
+      sortBy: 'PremiereDate',
+      sortOrder: 'Descending',
+      recursive: true,
+      minPremiereDate: DateTime.utc(2026, 10, 4),
+      limit: 300,
+    );
+
+    final request = requests.single;
+    expect(request.path, '/library/sections/2/all');
+    expect(request.queryParameters['sort'], 'originallyAvailableAt:desc');
+    expect(request.queryParameters['X-Plex-Container-Size'], 300);
+    expect((result['Items'] as List).map((item) => item['Name']), ['Newer']);
   });
 
   test('a season lists its episodes and a series all of them', () async {
