@@ -147,6 +147,8 @@ class MainActivity : AudioServiceActivity(), GamepadsCompatibleActivity {
         override fun onEmulatorKeyboard(keyCode: Int) = sendEmulatorKeyboardKey(keyCode)
 
         override fun onNavigate(axis: String, direction: String) = sendGamepadNavigate(axis, direction)
+
+        override fun onBlockedPadButton() = sendGamepadBlockedButton()
     })
     private var watchNextChannel: MethodChannel? = null
     private var watchNextPublisher: WatchNextPublisher? = null
@@ -998,6 +1000,14 @@ class MainActivity : AudioServiceActivity(), GamepadsCompatibleActivity {
                 "onNavigate",
                 mapOf("axis" to axis, "direction" to direction),
             )
+        }
+    }
+
+    // A pad button landed with navigation switched off: one chance per app run
+    // to point the player at the setting, delivered as a plain event.
+    private fun sendGamepadBlockedButton() {
+        runOnUiThread {
+            gamepadChannel?.invokeMethod("onBlockedPadButton", null)
         }
     }
 

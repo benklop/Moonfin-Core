@@ -700,6 +700,21 @@ class AppLocalizationsKo extends AppLocalizations {
   String get gamepadNavigationDescription => '연결된 게임 컨트롤러로 포커스를 이동하고 항목을 선택합니다';
 
   @override
+  String get gamepadNavigationOffSubtitle =>
+      'Never let a game controller move focus or select items';
+
+  @override
+  String get gamepadNavigationOnSubtitle =>
+      'Always let a game controller move focus and select items';
+
+  @override
+  String get gamepadNavigationAutoSubtitle =>
+      'Turns on while the signed-in user has a games library';
+
+  @override
+  String get gamepadDetected => 'Controller detected. Use it to navigate?';
+
+  @override
   String get themeMoonfin => 'Moonfin';
 
   @override
@@ -849,6 +864,9 @@ class AppLocalizationsKo extends AppLocalizations {
 
   @override
   String get gameExitGame => '게임 종료';
+
+  @override
+  String get gameMenuHint => 'Press ⌂, or hold Select+Start, to open the menu';
 
   @override
   String get gameSavingBeforeExit => '저장 중…';
@@ -2114,6 +2132,9 @@ class AppLocalizationsKo extends AppLocalizations {
 
   @override
   String get off => '끔';
+
+  @override
+  String get on => 'On';
 
   @override
   String streamTypeFallback(String streamType, int number) {

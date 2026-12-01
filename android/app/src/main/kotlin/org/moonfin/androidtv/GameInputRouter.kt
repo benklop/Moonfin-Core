@@ -17,6 +17,7 @@ internal class GameInputRouter(
         fun onEmulatorButton(label: String, pressed: Boolean, device: Map<String, String>?)
         fun onEmulatorKeyboard(keyCode: Int)
         fun onNavigate(axis: String, direction: String)
+        fun onBlockedPadButton()
     }
 
     private var gameActive = false
@@ -24,6 +25,9 @@ internal class GameInputRouter(
     // Off until Dart says otherwise, matching the preference default, so a pad
     // can't drive the UI in the moments before the flag arrives.
     private var navigationEnabled = false
+    // Fired once per process, the first time a pad button is dropped by the
+    // gate above: the user clearly owns a controller and deserves a heads-up.
+    private var blockedPadNotified = false
     // Per controller, not global.
     private class PadState {
         var hatX = 0
@@ -46,6 +50,13 @@ internal class GameInputRouter(
 
     private val padStates = mutableMapOf<String, PadState>()
 
+    // Everything a pad was still physically holding the moment a game ended.
+    // Those very presses confirmed the exit, so until each is released the
+    // matching keys are consumed here: letting one through would activate the
+    // focused UI element underneath, which is usually the Play button -- the
+    // game would restart from the button that just closed it.
+    private val drainingLabels = mutableSetOf<String>()
+
     // A removed device can no longer be resolved with InputDevice.getDevice, so
     // its descriptor has to be remembered while it is still present.
     private val descriptorsByDeviceId = mutableMapOf<Int, String>()
@@ -66,6 +77,13 @@ internal class GameInputRouter(
     private val deviceCache = mutableMapOf<String, Map<String, String>>()
 
     fun setGameActive(active: Boolean) {
+        if (!active) {
+            // Arm the release drain from what is held right now. Taken before
+            // the reset below, which forgets the pad states entirely.
+            padStates.values.forEach { state -> drainingLabels.addAll(state.heldLabels) }
+        } else {
+            drainingLabels.clear()
+        }
         gameActive = active
         resetSessionState()
     }
@@ -90,8 +108,16 @@ internal class GameInputRouter(
      * running game owns its pad, and what it lets fall through still has to
      * reach Android.
      */
-    fun blocksNavigation(event: KeyEvent): Boolean =
-        !gameActive && !navigationEnabled && KeyEvent.isGamepadButton(event.keyCode)
+    fun blocksNavigation(event: KeyEvent): Boolean {
+        val blocked = !gameActive && !navigationEnabled && KeyEvent.isGamepadButton(event.keyCode)
+        if (blocked && !blockedPadNotified) {
+            // A pad button is landing somewhere no one wired it up: tell the
+            // UI side once, so it can offer to switch navigation on.
+            blockedPadNotified = true
+            callbacks.onBlockedPadButton()
+        }
+        return blocked
+    }
 
     fun gamepadDevices(): List<Map<String, String>> =
         InputDevice.getDeviceIds()
@@ -102,7 +128,7 @@ internal class GameInputRouter(
 
     /** Returns true only when this router consumed the event. */
     fun onKeyEvent(event: KeyEvent): Boolean {
-        if (!gameActive) return false
+        if (!gameActive) return drainHeldRelease(event.action, event.keyCode)
 
         val device = physicalDevice(event.device)
         if (handlePhysicalDpadKey(event, device)) return true
@@ -170,6 +196,10 @@ internal class GameInputRouter(
     fun onDeviceRemoved(deviceId: Int) {
         val descriptor = descriptorsByDeviceId.remove(deviceId) ?: return
         padStates.remove(descriptor)?.let { state ->
+            // Its releases will never arrive, so its share of the post-game
+            // drain goes with it; a pad ripped out mid-press must not jam the
+            // rest of the set forever.
+            drainingLabels.removeAll(state.heldLabels)
             for (label in state.heldLabels) {
                 callbacks.onEmulatorButton(label, false, state.identity)
             }
@@ -184,6 +214,30 @@ internal class GameInputRouter(
         deviceCache.remove(descriptor)
         NativeInputDeviceClassifier.invalidate(deviceId)
     }
+
+    /**
+     * Consumes keys belonging to [drainingLabels] while it is non-empty. Both
+     * edges and repeats are eaten, not just releases: the finger is down, so
+     * the key keeps repeating, and any of those would hit the UI the same as
+     * the release would. Plain action/keyCode arguments rather than a KeyEvent
+     * so the unit tests can exercise it without constructing Android objects.
+     */
+    private fun drainHeldRelease(action: Int, keyCode: Int): Boolean {
+        if (drainingLabels.isEmpty()) return false
+        val label = emulatorGamepadLabel(keyCode) ?: return false
+        if (label !in drainingLabels) return false
+        if (action == KeyEvent.ACTION_UP) drainingLabels.remove(label)
+        return true
+    }
+
+    /** Test seam: seed the release drain without going through a live pad state. */
+    internal fun armDrainForTest(labels: Collection<String>) {
+        drainingLabels.addAll(labels)
+    }
+
+    /** Test seam: drive one key through the release drain. */
+    internal fun drainForTest(action: Int, keyCode: Int): Boolean =
+        drainHeldRelease(action, keyCode)
 
     private fun resetSessionState() {
         padStates.clear()
@@ -346,7 +400,9 @@ internal class GameInputRouter(
         else -> null
     }
 
-    private companion object {
+    // internal (rather than the class's implicit private) so the unit tests
+    // can pin the label vocabulary EmulatorJS relies on.
+    internal companion object {
         const val AXIS_PRESS_THRESHOLD = 0.5f
         // Events that arrive without an InputDevice share one bucket rather
         // than colliding with a real controller's state.
@@ -361,7 +417,9 @@ internal class GameInputRouter(
             KeyEvent.KEYCODE_DPAD_LEFT,
             KeyEvent.KEYCODE_DPAD_RIGHT,
         )
-        val EMULATOR_JS_KEYS = mapOf(
+        // internal so the unit tests can pin the label vocabulary, which
+        // EmulatorJS relies on.
+        internal val EMULATOR_JS_KEYS = mapOf(
             KeyEvent.KEYCODE_BACK to BACK,
             KeyEvent.KEYCODE_DPAD_UP to "DPAD_UP",
             KeyEvent.KEYCODE_DPAD_DOWN to "DPAD_DOWN",
@@ -375,6 +433,9 @@ internal class GameInputRouter(
             KeyEvent.KEYCODE_BUTTON_Y to "BUTTON_0",
             KeyEvent.KEYCODE_BUTTON_START to "START",
             KeyEvent.KEYCODE_BUTTON_SELECT to "SELECT",
+            // The Guide/Mode button opens the in-game menu, the same gesture
+            // the native backend takes on MENU/MODE/ESC.
+            KeyEvent.KEYCODE_BUTTON_MODE to "MENU",
             KeyEvent.KEYCODE_BUTTON_L1 to "BUTTON_6",
             KeyEvent.KEYCODE_BUTTON_R1 to "BUTTON_7",
             KeyEvent.KEYCODE_BUTTON_L2 to LEFT_BOTTOM_SHOULDER,

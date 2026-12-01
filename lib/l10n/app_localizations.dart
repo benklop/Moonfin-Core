@@ -1270,6 +1270,30 @@ abstract class AppLocalizations {
   /// **'Let a connected game controller move focus and select items'**
   String get gamepadNavigationDescription;
 
+  /// Settings dialog subtitle for the gamepad navigation off option
+  ///
+  /// In en, this message translates to:
+  /// **'Never let a game controller move focus or select items'**
+  String get gamepadNavigationOffSubtitle;
+
+  /// Settings dialog subtitle for the gamepad navigation on option
+  ///
+  /// In en, this message translates to:
+  /// **'Always let a game controller move focus and select items'**
+  String get gamepadNavigationOnSubtitle;
+
+  /// Settings dialog subtitle for the gamepad navigation auto option
+  ///
+  /// In en, this message translates to:
+  /// **'Turns on while the signed-in user has a games library'**
+  String get gamepadNavigationAutoSubtitle;
+
+  /// Snackbar shown once when a gamepad button is pressed while gamepad navigation is off
+  ///
+  /// In en, this message translates to:
+  /// **'Controller detected. Use it to navigate?'**
+  String get gamepadDetected;
+
   /// Display name for the Moonfin theme
   ///
   /// In en, this message translates to:
@@ -1557,6 +1581,12 @@ abstract class AppLocalizations {
   /// In en, this message translates to:
   /// **'Exit game'**
   String get gameExitGame;
+
+  /// One-time hint shown on the first frame when a gamepad is connected, telling the player how to open the in-game menu
+  ///
+  /// In en, this message translates to:
+  /// **'Press ⌂, or hold Select+Start, to open the menu'**
+  String get gameMenuHint;
 
   /// Shown over the paused game while it saves on the way out
   ///
@@ -3723,6 +3753,12 @@ abstract class AppLocalizations {
   /// In en, this message translates to:
   /// **'Off'**
   String get off;
+
+  /// Generic on/off pair to off
+  ///
+  /// In en, this message translates to:
+  /// **'On'**
+  String get on;
 
   /// Fallback label for unnamed audio or subtitle stream
   ///

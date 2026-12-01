@@ -9,6 +9,126 @@ import '../../../preference/preference_constants.dart';
 import '../../../preference/user_preferences.dart';
 import '../../../util/system_ui.dart';
 
+/// How long Start is held before it opens the in-game menu, and the length of
+/// the Select+Start fallback chord. Shared by every backend so the gesture
+/// feels identical no matter who reads the controller.
+const Duration kGameMenuHoldDuration = Duration(milliseconds: 1500);
+
+/// Decides when the in-game menu opens from start/select/home edges.
+///
+/// The menu can be opened three ways, strongest first:
+/// - the Home/Guide button, on press (instant);
+/// - Start held for [holdDuration];
+/// - Select pressed while Start is held (the chord, instant).
+///
+/// It is pure Dart and holds no platform notion of a controller, so the same
+/// instance drives the Dart gamepad path, the mirrored Android/Apple button
+/// events, and the unit tests. Presses that do not form the chord are reported
+/// through [onPassThrough] so the caller can relay them to the core untouched.
+class GameMenuChordDetector {
+  GameMenuChordDetector({
+    this.holdDuration = kGameMenuHoldDuration,
+    required this.onOpenMenu,
+    required this.onPassThrough,
+  });
+
+  /// How long Start is held before it opens the menu on its own.
+  final Duration holdDuration;
+
+  /// Fires the moment a menu gesture completes. The caller decides what
+  /// "opening" means (and may toggle an already-open menu shut).
+  final VoidCallback onOpenMenu;
+
+  /// A start/select edge that was not part of the chord: [isStart] says which
+  /// button, [pressed] its direction. Relay these to the core.
+  final void Function(bool isStart, bool pressed) onPassThrough;
+
+  bool _startDown = false;
+  bool _startFired = false;
+  bool _startSwallowed = false;
+  bool _selectDown = false;
+  bool _selectSwallowed = false;
+  Timer? _holdTimer;
+
+  /// Whether Start is currently held and not yet spent, so the UI can show a
+  /// hold-in-progress affordance.
+  bool get isStartHeld => _startDown && !_startFired;
+
+  void start(bool pressed) {
+    if (pressed) {
+      if (_startDown) return;
+      _startDown = true;
+      _startFired = false;
+      _startSwallowed = false;
+      _holdTimer?.cancel();
+      _holdTimer = Timer(holdDuration, () {
+        if (!_startDown) return;
+        // The hold completed: the menu opens and both buttons are spent, so a
+        // later physical release must not pulse Start at the core.
+        _startDown = false;
+        _startFired = true;
+        _selectSwallowed = false;
+        onOpenMenu();
+      });
+      return;
+    }
+    if (!_startDown) return;
+    _startDown = false;
+    _holdTimer?.cancel();
+    _holdTimer = null;
+    if (_startSwallowed) {
+      _startSwallowed = false;
+    } else if (!_startFired) {
+      // A quick tap that never became a hold: pulse Start at the core.
+      onPassThrough(true, false);
+    }
+    _startFired = false;
+  }
+
+  void select(bool pressed) {
+    if (pressed) {
+      if (_selectDown) return;
+      _selectDown = true;
+      if (_startDown && !_startFired) {
+        // Chord: Start is mid-hold, so the menu opens now and neither button
+        // is relayed to the core.
+        _selectSwallowed = true;
+        _startSwallowed = true;
+        _holdTimer?.cancel();
+        _holdTimer = null;
+        onOpenMenu();
+        return;
+      }
+      onPassThrough(false, true);
+      return;
+    }
+    if (!_selectDown) return;
+    _selectDown = false;
+    if (_selectSwallowed) {
+      _selectSwallowed = false;
+      return;
+    }
+    onPassThrough(false, false);
+  }
+
+  /// The Home/Guide button opens the menu on press, no hold required.
+  void home(bool pressed) {
+    if (pressed) onOpenMenu();
+  }
+
+  /// Drops any in-progress gesture, for when the overlay is closed by other
+  /// means or the screen is disposed. Swallows nothing further afterwards.
+  void reset() {
+    _holdTimer?.cancel();
+    _holdTimer = null;
+    _startDown = false;
+    _startFired = false;
+    _startSwallowed = false;
+    _selectDown = false;
+    _selectSwallowed = false;
+  }
+}
+
 /// Wraps an index-driven game menu selection, including reverse navigation.
 ///
 /// Game overlays intentionally do not use Flutter focus because their game

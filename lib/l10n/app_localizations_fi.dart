@@ -711,6 +711,21 @@ class AppLocalizationsFi extends AppLocalizations {
       'Annetaan liitetyn peliohjaimen siirtää kohdistusta ja valita kohteita';
 
   @override
+  String get gamepadNavigationOffSubtitle =>
+      'Never let a game controller move focus or select items';
+
+  @override
+  String get gamepadNavigationOnSubtitle =>
+      'Always let a game controller move focus and select items';
+
+  @override
+  String get gamepadNavigationAutoSubtitle =>
+      'Turns on while the signed-in user has a games library';
+
+  @override
+  String get gamepadDetected => 'Controller detected. Use it to navigate?';
+
+  @override
   String get themeMoonfin => 'Moonfin';
 
   @override
@@ -869,6 +884,9 @@ class AppLocalizationsFi extends AppLocalizations {
 
   @override
   String get gameExitGame => 'Poistu pelistä';
+
+  @override
+  String get gameMenuHint => 'Press ⌂, or hold Select+Start, to open the menu';
 
   @override
   String get gameSavingBeforeExit => 'Tallennetaan…';
@@ -2157,6 +2175,9 @@ class AppLocalizationsFi extends AppLocalizations {
 
   @override
   String get off => 'Pois';
+
+  @override
+  String get on => 'On';
 
   @override
   String streamTypeFallback(String streamType, int number) {

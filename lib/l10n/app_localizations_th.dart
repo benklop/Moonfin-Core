@@ -708,6 +708,21 @@ class AppLocalizationsTh extends AppLocalizations {
       'Let a connected game controller move focus and select items';
 
   @override
+  String get gamepadNavigationOffSubtitle =>
+      'Never let a game controller move focus or select items';
+
+  @override
+  String get gamepadNavigationOnSubtitle =>
+      'Always let a game controller move focus and select items';
+
+  @override
+  String get gamepadNavigationAutoSubtitle =>
+      'Turns on while the signed-in user has a games library';
+
+  @override
+  String get gamepadDetected => 'Controller detected. Use it to navigate?';
+
+  @override
   String get themeMoonfin => 'Moonfin';
 
   @override
@@ -865,6 +880,9 @@ class AppLocalizationsTh extends AppLocalizations {
 
   @override
   String get gameExitGame => 'Exit game';
+
+  @override
+  String get gameMenuHint => 'Press ⌂, or hold Select+Start, to open the menu';
 
   @override
   String get gameSavingBeforeExit => 'Saving…';
@@ -2143,6 +2161,9 @@ class AppLocalizationsTh extends AppLocalizations {
 
   @override
   String get off => 'ปิด';
+
+  @override
+  String get on => 'On';
 
   @override
   String streamTypeFallback(String streamType, int number) {

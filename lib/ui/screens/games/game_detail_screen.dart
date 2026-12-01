@@ -136,9 +136,19 @@ class _GameDetailScreenState extends State<GameDetailScreen> with RouteAware {
   @override
   void didPopNext() {
     super.didPopNext();
+    final wasCovered = _routeIsCovered;
     _routeIsCovered = false;
     _retroArtworkDataSource?.onRouteReentered();
     if (mounted) setState(() {});
+    if (wasCovered) {
+      // Gameplay ended. Put keyboard and pad focus on Play/Continue, the
+      // sensible place to land: the exit confirm button sat on it while the
+      // game ran, and an undirected pad press would otherwise activate
+      // wherever the focus wandered.
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted && !_routeIsCovered) _primaryActionFocusNode.requestFocus();
+      });
+    }
   }
 
   @override

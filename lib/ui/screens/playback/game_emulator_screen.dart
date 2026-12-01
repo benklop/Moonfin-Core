@@ -136,10 +136,16 @@ class _GameEmulatorScreenState extends State<GameEmulatorScreen>
   bool _controlsCloseQueryInFlight = false;
   bool _confirmingExit = false;
 
-  // Open-overlay gesture: hold Start+Select for 5 seconds.
+  // Open-overlay gesture: hold Start+Select for kGameMenuHoldDuration.
   bool _startHeld = false;
   bool _selectHeld = false;
   Timer? _comboTimer;
+
+  // One-time "where is the menu?" hint, shown when the first physical pad
+  // button arrives. Mirrors the native player screen's notice.
+  bool _notifiedMenuHint = false;
+  String? _inputNotice;
+  Timer? _inputNoticeTimer;
 
   // Android delivers hardware-gamepad events to the focused WebView (hybrid composition), not
   // to Flutter, and the System WebView does not expose the browser Gamepad API, so the native
@@ -241,6 +247,13 @@ class _GameEmulatorScreenState extends State<GameEmulatorScreen>
   }
 
   void _onPadButton(String label, bool pressed, Map<String, dynamic>? device) {
+    // The first physical pad button means a real controller is in play, so
+    // point the player at the menu gesture once. Keyboard and touch paths
+    // never reach this method.
+    if (!_notifiedMenuHint) {
+      _notifiedMenuHint = true;
+      _showInputNotice(_l10n?.gameMenuHint);
+    }
     if (_emulatorControlsOpen) {
       // Do not hold the platform-channel handler open while waiting for a
       // WebView callback. That serialized quick d-pad taps behind each other
@@ -469,6 +482,13 @@ class _GameEmulatorScreenState extends State<GameEmulatorScreen>
       if (mounted) setState(() {});
     }
 
+    if (sem == _Gp.menu) {
+      // The Guide button is the in-game menu key. It drives only the overlay;
+      // it is never injected into the emulator, unlike every other semantic.
+      if (pressed) _openOverlay();
+      return;
+    }
+
     if (_pickerOpen) {
       if (!pressed) return;
       switch (sem) {
@@ -568,7 +588,7 @@ class _GameEmulatorScreenState extends State<GameEmulatorScreen>
 
   void _updateCombo() {
     if (_startHeld && _selectHeld && !_menuOpen) {
-      _comboTimer ??= Timer(const Duration(seconds: 5), () {
+      _comboTimer ??= Timer(kGameMenuHoldDuration, () {
         _comboTimer = null;
         if (_startHeld && _selectHeld && !_menuOpen) _openOverlay();
       });
@@ -579,6 +599,17 @@ class _GameEmulatorScreenState extends State<GameEmulatorScreen>
   }
 
   bool get _comboActive => _startHeld && _selectHeld && !_menuOpen;
+
+  // Brief, self-clearing notice drawn over the game. Kept apart from the
+  // longer-lived overlays so a hint never fights a menu for the same corner.
+  void _showInputNotice(String? message) {
+    if (message == null || message.isEmpty || !mounted) return;
+    _inputNoticeTimer?.cancel();
+    setState(() => _inputNotice = message);
+    _inputNoticeTimer = Timer(const Duration(seconds: 3), () {
+      if (mounted) setState(() => _inputNotice = null);
+    });
+  }
 
   void _openOverlay() {
     if (_overlayOpen) return;
@@ -1364,6 +1395,7 @@ class _GameEmulatorScreenState extends State<GameEmulatorScreen>
     _releaseScreensaverBlock();
     releaseGameAudio();
     _comboTimer?.cancel();
+    _inputNoticeTimer?.cancel();
     _controlsCloseWatch?.cancel();
     _settingsScroll.dispose();
     _overlayScroll.dispose();
@@ -1491,6 +1523,7 @@ class _GameEmulatorScreenState extends State<GameEmulatorScreen>
                 ),
               ),
             if (_comboActive) _buildHoldIndicator(),
+            if (_inputNotice != null) _buildInputNotice(),
             // Menu button for touch/mouse users (opens the same overlay).
             Positioned(
               top: 8,
@@ -1798,6 +1831,31 @@ class _GameEmulatorScreenState extends State<GameEmulatorScreen>
     );
   }
 
+  Widget _buildInputNotice() {
+    return Positioned(
+      left: 0,
+      right: 0,
+      top: 8,
+      child: Center(
+        child: SafeArea(
+          child: Container(
+            margin: const EdgeInsets.symmetric(horizontal: 16),
+            padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
+            decoration: BoxDecoration(
+              color: Colors.black.withValues(alpha: 0.6),
+              borderRadius: BorderRadius.circular(20),
+            ),
+            child: Text(
+              _inputNotice ?? '',
+              textAlign: TextAlign.center,
+              style: const TextStyle(color: Colors.white, fontSize: 13),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
   Widget _buildHoldIndicator() {
     return Positioned(
       left: 0,
@@ -1818,7 +1876,7 @@ class _GameEmulatorScreenState extends State<GameEmulatorScreen>
                 height: 18,
                 child: TweenAnimationBuilder<double>(
                   tween: Tween(begin: 0, end: 1),
-                  duration: const Duration(seconds: 5),
+                  duration: kGameMenuHoldDuration,
                   builder: (_, value, _) => CircularProgressIndicator(
                     value: value,
                     strokeWidth: 2,
@@ -1964,7 +2022,7 @@ class _GameOption {
   int currentIndex;
 }
 
-enum _Gp { up, down, left, right, confirm, cancel, start, select, other }
+enum _Gp { up, down, left, right, confirm, cancel, start, select, menu, other }
 
 _Gp _semanticFromEmulatorLabel(String label) => switch (label) {
   'DPAD_UP' => _Gp.up,
@@ -1975,6 +2033,8 @@ _Gp _semanticFromEmulatorLabel(String label) => switch (label) {
   'BUTTON_1' => _Gp.cancel,
   'START' => _Gp.start,
   'SELECT' => _Gp.select,
+  // The Guide button, which the native backend maps the same way.
+  'MENU' => _Gp.menu,
   _ => _Gp.other,
 };
 
@@ -1997,6 +2057,9 @@ _Gp _semanticFromStandard(int index) {
       return _Gp.start;
     case 8:
       return _Gp.select;
+    // The standard mapping's Home/Guide slot.
+    case 16:
+      return _Gp.menu;
     default:
       return _Gp.other;
   }

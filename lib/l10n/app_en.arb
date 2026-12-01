@@ -853,6 +853,22 @@
   "@gamepadNavigationDescription": {
     "description": "Settings subtitle for the gamepad navigation switch"
   },
+  "gamepadNavigationOffSubtitle": "Never let a game controller move focus or select items",
+  "@gamepadNavigationOffSubtitle": {
+    "description": "Settings dialog subtitle for the gamepad navigation off option"
+  },
+  "gamepadNavigationOnSubtitle": "Always let a game controller move focus and select items",
+  "@gamepadNavigationOnSubtitle": {
+    "description": "Settings dialog subtitle for the gamepad navigation on option"
+  },
+  "gamepadNavigationAutoSubtitle": "Turns on while the signed-in user has a games library",
+  "@gamepadNavigationAutoSubtitle": {
+    "description": "Settings dialog subtitle for the gamepad navigation auto option"
+  },
+  "gamepadDetected": "Controller detected. Use it to navigate?",
+  "@gamepadDetected": {
+    "description": "Snackbar shown once when a gamepad button is pressed while gamepad navigation is off"
+  },
   "themeMoonfin": "Moonfin",
   "@themeMoonfin": {
     "description": "Display name for the Moonfin theme"
@@ -1049,6 +1065,10 @@
   "gameExitGame": "Exit game",
   "@gameExitGame": {
     "description": "Exit confirmation choice that leaves the game"
+  },
+  "gameMenuHint": "Press ⌂, or hold Select+Start, to open the menu",
+  "@gameMenuHint": {
+    "description": "One-time hint shown on the first frame when a gamepad is connected, telling the player how to open the in-game menu"
   },
   "gameSavingBeforeExit": "Saving…",
   "@gameSavingBeforeExit": {
@@ -2883,6 +2903,10 @@
   "off": "Off",
   "@off": {
     "description": "Label for subtitle off option"
+  },
+  "on": "On",
+  "@on": {
+    "description": "Generic on/off pair to off"
   },
   "streamTypeFallback": "{streamType} {number}",
   "@streamTypeFallback": {
