@@ -25,6 +25,13 @@ class AndroidGamepadChannel {
   _controllerDiagnosticsAxesHandler;
   static Future<dynamic> Function(MethodCall)?
   _controllerDiagnosticsButtonHandler;
+  // Wired by the navigation scope: a pad button landed while navigation is
+  // off, so this is the moment to offer to switch it on. The native side
+  // sends it at most once per app run.
+  static void Function()? _blockedPadButtonHandler;
+  static void setBlockedPadButtonHandler(void Function()? handler) =>
+      _blockedPadButtonHandler = handler;
+
   static AndroidStickNavigator? _navigator;
   static bool _installed = false;
 
@@ -182,6 +189,9 @@ class AndroidGamepadChannel {
           axis: args['axis'] as String? ?? '',
           direction: args['direction'] as String? ?? 'none',
         );
+        return null;
+      case 'onBlockedPadButton':
+        _blockedPadButtonHandler?.call();
         return null;
       default:
         return null;

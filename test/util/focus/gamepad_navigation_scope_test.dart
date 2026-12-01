@@ -7,10 +7,17 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:gamepads/gamepads.dart';
 import 'package:get_it/get_it.dart';
 import 'package:jellyfin_preference/jellyfin_preference.dart';
+import 'package:moonfin/preference/preference_constants.dart';
 import 'package:moonfin/preference/user_preferences.dart';
+import 'package:moonfin/util/focus/gamepad/game_session_gate.dart';
 import 'package:moonfin/util/focus/gamepad/gamepad_navigation_scope.dart';
 import 'package:moonfin/util/platform_detection.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+
+/// A stand-in games-library answer that never changes.
+class _FixedBool extends ValueNotifier<bool> {
+  _FixedBool(super.value);
+}
 
 NormalizedGamepadEvent _button(GamepadButton button, {required bool pressed}) =>
     NormalizedGamepadEvent(
@@ -68,11 +75,20 @@ void main() {
     await GetIt.instance.reset();
   });
 
-  Future<void> mount(WidgetTester tester) => tester.pumpWidget(
-    MaterialApp(
-      home: GamepadNavigationScope(events: pad.stream, child: const SizedBox()),
-    ),
-  );
+  Future<void> mount(
+    WidgetTester tester, {
+    ValueListenable<bool>? hasGamesLibrary,
+  }) =>
+      tester.pumpWidget(
+        MaterialApp(
+          home: GamepadNavigationScope(
+            events: pad.stream,
+            // Keep the tests away from the real library query.
+            hasGamesLibrary: hasGamesLibrary ?? _FixedBool(false),
+            child: const SizedBox(),
+          ),
+        ),
+      );
 
   Future<void> unmount(WidgetTester tester) =>
       tester.pumpWidget(const SizedBox());
@@ -113,13 +129,15 @@ void main() {
   ) async {
     await on(TargetPlatform.linux, () async {
       await mount(tester);
-      expect(prefs.get(UserPreferences.gamepadNavigationEnabled), isFalse);
+      expect(prefs.get(UserPreferences.gamepadNavigationMode),
+          GamepadNavigationMode.auto);
 
       await send(tester, _button(GamepadButton.dpadDown, pressed: true));
       await send(tester, _button(GamepadButton.dpadDown, pressed: false));
       await send(tester, _button(GamepadButton.a, pressed: true));
 
-      expect(seen, isEmpty, reason: 'off is the default and has to mean off');
+      expect(seen, isEmpty,
+          reason: 'auto without a games library has to mean off');
       await unmount(tester);
     });
   });
@@ -129,7 +147,10 @@ void main() {
   ) async {
     await on(TargetPlatform.linux, () async {
       await mount(tester);
-      await prefs.set(UserPreferences.gamepadNavigationEnabled, true);
+      await prefs.set(
+        UserPreferences.gamepadNavigationMode,
+        GamepadNavigationMode.on,
+      );
       await tester.pump();
 
       await send(tester, _button(GamepadButton.dpadDown, pressed: true));
@@ -155,7 +176,10 @@ void main() {
     await on(TargetPlatform.linux, () async {
       expect(GamepadNavigationScope.isConfigurable, isTrue);
       await mount(tester);
-      await prefs.set(UserPreferences.gamepadNavigationEnabled, true);
+      await prefs.set(
+        UserPreferences.gamepadNavigationMode,
+        GamepadNavigationMode.on,
+      );
       await tester.pump();
 
       await send(tester, _button(GamepadButton.dpadDown, pressed: true));
@@ -170,13 +194,19 @@ void main() {
   ) async {
     await on(TargetPlatform.linux, () async {
       await mount(tester);
-      await prefs.set(UserPreferences.gamepadNavigationEnabled, true);
+      await prefs.set(
+        UserPreferences.gamepadNavigationMode,
+        GamepadNavigationMode.on,
+      );
       await tester.pump();
       await send(tester, _button(GamepadButton.dpadRight, pressed: true));
       expect(downs(), [LogicalKeyboardKey.arrowRight]);
       expect(ups(), isEmpty);
 
-      await prefs.set(UserPreferences.gamepadNavigationEnabled, false);
+      await prefs.set(
+        UserPreferences.gamepadNavigationMode,
+        GamepadNavigationMode.off,
+      );
       await tester.pump();
       expect(
         ups(),
@@ -197,7 +227,10 @@ void main() {
     tester,
   ) async {
     await on(TargetPlatform.linux, () async {
-      await prefs.set(UserPreferences.gamepadNavigationEnabled, true);
+      await prefs.set(
+        UserPreferences.gamepadNavigationMode,
+        GamepadNavigationMode.on,
+      );
       await mount(tester);
 
       await send(tester, _button(GamepadButton.b, pressed: true));
@@ -237,11 +270,17 @@ void main() {
           await tester.pump();
           expect(pushes(), ['false']);
 
-          await prefs.set(UserPreferences.gamepadNavigationEnabled, true);
+          await prefs.set(
+        UserPreferences.gamepadNavigationMode,
+        GamepadNavigationMode.on,
+      );
           await tester.pump();
           expect(pushes(), ['false', 'true']);
 
-          await prefs.set(UserPreferences.gamepadNavigationEnabled, false);
+          await prefs.set(
+        UserPreferences.gamepadNavigationMode,
+        GamepadNavigationMode.off,
+      );
           await tester.pump();
           expect(pushes(), ['false', 'true', 'false']);
           await unmount(tester);
@@ -251,7 +290,10 @@ void main() {
 
     testWidgets('the plugin stream is left alone even when on', (tester) async {
       await on(TargetPlatform.android, () async {
-        await prefs.set(UserPreferences.gamepadNavigationEnabled, true);
+        await prefs.set(
+          UserPreferences.gamepadNavigationMode,
+          GamepadNavigationMode.on,
+        );
         await mount(tester);
         await send(tester, _button(GamepadButton.dpadDown, pressed: true));
         expect(
@@ -259,6 +301,80 @@ void main() {
           isEmpty,
           reason: 'pad buttons already reach Flutter as real keys on Android',
         );
+        await unmount(tester);
+      });
+    });
+  });
+
+  group('session safety net', () {
+    testWidgets(
+      'keeps the pad steering while a game session runs, even when off',
+      (tester) async {
+        await on(TargetPlatform.linux, () async {
+          // Explicitly off, so only the gate can turn it back on.
+          await prefs.set(
+            UserPreferences.gamepadNavigationMode,
+            GamepadNavigationMode.off,
+          );
+          await mount(tester);
+          await send(tester, _button(GamepadButton.dpadDown, pressed: true));
+          expect(seen, isEmpty);
+
+          GameSessionGate.begin();
+          await tester.pump();
+          await send(tester, _button(GamepadButton.dpadDown, pressed: true));
+          expect(downs(), [LogicalKeyboardKey.arrowDown]);
+
+          GameSessionGate.end();
+          await tester.pump();
+          expect(
+            ups(),
+            [LogicalKeyboardKey.arrowDown],
+            reason: 'the session ending lets the off setting win again',
+          );
+          await unmount(tester);
+        });
+      },
+    );
+  });
+
+  group('auto mode', () {
+    testWidgets('turns on while the signed-in user has a games library', (
+      tester,
+    ) async {
+      await on(TargetPlatform.linux, () async {
+        final hasGames = ValueNotifier<bool>(true);
+        addTearDown(hasGames.dispose);
+        await mount(tester, hasGamesLibrary: hasGames);
+
+        await send(tester, _button(GamepadButton.dpadDown, pressed: true));
+        expect(downs(), [LogicalKeyboardKey.arrowDown]);
+        await send(tester, _button(GamepadButton.dpadDown, pressed: false));
+        await unmount(tester);
+      });
+    });
+
+    testWidgets('flips off when the games library goes away', (
+      tester,
+    ) async {
+      await on(TargetPlatform.linux, () async {
+        final hasGames = ValueNotifier<bool>(true);
+        addTearDown(hasGames.dispose);
+        await mount(tester, hasGamesLibrary: hasGames);
+
+        await send(tester, _button(GamepadButton.dpadRight, pressed: true));
+        expect(downs(), [LogicalKeyboardKey.arrowRight]);
+
+        hasGames.value = false;
+        await tester.pump();
+        expect(
+          ups(),
+          [LogicalKeyboardKey.arrowRight],
+          reason: 'losing the library cuts the pad off mid-hold',
+        );
+        seen.clear();
+        await send(tester, _button(GamepadButton.dpadLeft, pressed: true));
+        expect(seen, isEmpty);
         await unmount(tester);
       });
     });

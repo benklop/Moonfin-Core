@@ -61,11 +61,29 @@ class _AppearanceScreenState extends State<_AppearanceScreen> {
                     ),
                   ),
                   if (GamepadNavigationScope.isConfigurable)
-                    SwitchPreferenceTile(
-                      preference: UserPreferences.gamepadNavigationEnabled,
+                    EnumPreferenceTile<GamepadNavigationMode>(
+                      preference: UserPreferences.gamepadNavigationMode,
                       title: l10n.gamepadNavigation,
-                      subtitle: l10n.gamepadNavigationDescription,
+                      description: l10n.gamepadNavigationDescription,
                       icon: Icons.sports_esports_outlined,
+                      labelOf: (value) => switch (value) {
+                        GamepadNavigationMode.off => l10n.off,
+                        GamepadNavigationMode.on => l10n.on,
+                        GamepadNavigationMode.auto => l10n.auto,
+                      },
+                      dialogLabelOf: (value) => switch (value) {
+                        GamepadNavigationMode.off => l10n.off,
+                        GamepadNavigationMode.on => l10n.on,
+                        GamepadNavigationMode.auto => l10n.auto,
+                      },
+                      dialogSubtitleOf: (value) => switch (value) {
+                        GamepadNavigationMode.off =>
+                          l10n.gamepadNavigationOffSubtitle,
+                        GamepadNavigationMode.on =>
+                          l10n.gamepadNavigationOnSubtitle,
+                        GamepadNavigationMode.auto =>
+                          l10n.gamepadNavigationAutoSubtitle,
+                      },
                     ),
                 ],
               ),

@@ -18,6 +18,7 @@ import '../../../preference/preference_constants.dart';
 import '../../../util/game_cores.dart';
 import '../../../util/game_sram_sync.dart';
 import '../../../util/platform_detection.dart';
+import '../../../util/focus/gamepad/game_session_gate.dart';
 import '../../../util/focus/gamepad/gamepad_suppressor.dart';
 import '../../../util/focus/gamepad/android_gamepad_channel.dart';
 import '../../../util/desktop_emulator_gamepad.dart';
@@ -167,6 +168,9 @@ class _GameEmulatorScreenState extends State<GameEmulatorScreen>
     // Outside the Android guard on purpose, because the pad belongs to the
     // game on every platform. Either way UI navigation shouldn't also react.
     GamepadSuppressor.push();
+    // Session gate: the navigation safety net keeps the pad able to get the
+    // player out of this screen however the session ends.
+    GameSessionGate.begin();
     claimGameAudio();
     if (PlatformDetection.isAndroid) {
       // Routed rather than taking the channel outright, since stick navigation
@@ -1408,6 +1412,7 @@ class _GameEmulatorScreenState extends State<GameEmulatorScreen>
     _desktopGamepad?.stop();
     _desktopGamepad = null;
     GamepadSuppressor.pop();
+    GameSessionGate.end();
     // Best-effort restore if disposed without going through _exit (e.g. system pop).
     _restoreSystemUi();
     super.dispose();

@@ -163,7 +163,26 @@ class UserPreferences extends ChangeNotifier {
     _seedClockFormatFromSystem();
     _migrateScreensaverPreferences();
     _migrateSystemImePreference();
+    _migrateGamepadNavigationMode();
     seedHideDescriptionTogglesFromLegacy();
+  }
+
+  // The pad switch became a tri-state. Carried over verbatim, because a
+  // stored false is a deliberate choice that must not flip to Auto and wake
+  // up a remote or virtual pad the user silenced (and on Apple TV a stored
+  // false must not revive the platform default of on). Nobody who never
+  // touched the switch has a stored value, so they fall to the new default.
+  void _migrateGamepadNavigationMode() {
+    const legacyKey = 'pref_gamepad_navigation_enabled';
+    if (!_store.containsKey(legacyKey)) return;
+    final legacy = _store.getBool(legacyKey);
+    if (!_store.containsKey(gamepadNavigationMode.key)) {
+      _store.set(
+        gamepadNavigationMode,
+        legacy == true ? GamepadNavigationMode.on : GamepadNavigationMode.off,
+      );
+    }
+    _store.remove(legacyKey);
   }
 
   // Carry over the pre-rename jellyseerr* preference keys to their seerr* names.
@@ -1837,12 +1856,19 @@ class UserPreferences extends ChangeNotifier {
   /// themselves either way. Belongs to the device rather than the account,
   /// like [useExternalPlayer], so it's neither synced nor stored per server.
   ///
-  /// On by default on Apple TV. Off there routes controller input to the
-  /// GameController profiles instead of the responder chain, which takes the
-  /// arrow presses third party remotes send along with it.
-  static final gamepadNavigationEnabled = Preference(
-    key: 'pref_gamepad_navigation_enabled',
-    defaultValue: PlatformDetection.isAppleTV,
+  /// [auto] is the default off Apple TV: it turns navigation on when the
+  /// signed-in user has a games library, so a games household gets the pad in
+  /// the UI without anyone hunting for the setting, and a movies-only setup
+  /// sees no change. On by default on Apple TV, where the remote is the
+  /// controller and Off there routes input to the GameController profiles
+  /// instead of the responder chain, which takes the arrow presses third
+  /// party remotes send along with it.
+  static final gamepadNavigationMode = EnumPreference(
+    key: 'pref_gamepad_navigation_mode',
+    defaultValue: PlatformDetection.isAppleTV
+        ? GamepadNavigationMode.on
+        : GamepadNavigationMode.auto,
+    values: GamepadNavigationMode.values,
   );
 
   /// How far a Siri Remote touchpad swipe moves focus on Apple TV. Belongs to

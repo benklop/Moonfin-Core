@@ -31,6 +31,7 @@ import '../../../util/native_controller_player_assignments.dart';
 import '../../../util/platform_detection.dart';
 import '../../../util/settings_save_retry.dart';
 import '../../../util/focus/gamepad/android_gamepad_channel.dart';
+import '../../../util/focus/gamepad/game_session_gate.dart';
 import '../../../util/focus/gamepad/gamepad_suppressor.dart';
 import '../../../util/system_ui.dart';
 import '../../navigation/destinations.dart';
@@ -328,6 +329,9 @@ class _NativeGamePlayerScreenState extends State<NativeGamePlayerScreen>
     // The pad belongs to the libretro core while a game is running, so UI level
     // pad navigation stays suppressed for the lifetime of this screen.
     GamepadSuppressor.push();
+    // ...while the session gate remembers the player owns a pad, so the
+    // navigation safety net can hand it back if the game ends badly.
+    GameSessionGate.begin();
     claimGameAudio();
     _events = _player.events.listen(
       _onEvent,
@@ -398,6 +402,7 @@ class _NativeGamePlayerScreenState extends State<NativeGamePlayerScreen>
     // Drain, not pop: the press that just confirmed "Exit" is still down and
     // would otherwise activate the Play button on the details screen beneath.
     GamepadSuppressor.popAfterRelease();
+    GameSessionGate.end();
     // Best-effort restore if disposed without going through an exit path.
     unawaited(_restoreSystemUi());
     // _exit() and _backOut() already await/queue their own stop() before

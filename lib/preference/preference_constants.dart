@@ -208,6 +208,11 @@ enum DesktopUiScale {
   final double scaleFactor;
 }
 
+/// Whether a game controller drives the app UI. [auto] resolves to on when
+/// the signed-in user has a games library, so homes that play games get the
+/// pad in the UI without changing a setting and everyone else sees no change.
+enum GamepadNavigationMode { off, on, auto }
+
 /// How much finger travel on the Siri Remote touchpad moves focus one item,
 /// in normalized pad units where the pad is 2.0 across. A full slow drag moves
 /// about two items on low, three on medium and five on high.
