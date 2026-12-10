@@ -161,6 +161,8 @@ GameDetail _gameDetail({
   List<String> availableCores = const [],
   bool? supportsCoreOverrides,
   bool supportsBackendOverrides = false,
+  bool favorite = false,
+  bool favoritesSupported = false,
   String? userCoreOverride,
   String? userBackendOverride,
   String? coreCompatibilityReason,
@@ -177,6 +179,8 @@ GameDetail _gameDetail({
   availableCores: availableCores,
   supportsCoreOverrides: supportsCoreOverrides,
   supportsBackendOverrides: supportsBackendOverrides,
+  favorite: favorite,
+  favoritesSupported: favoritesSupported,
   userCoreOverride: userCoreOverride,
   userBackendOverride: userBackendOverride,
   coreCompatibilityReason: coreCompatibilityReason,
@@ -242,6 +246,15 @@ void main() {
       ),
     );
     when(() => gamesApi.getSave(any())).thenAnswer((_) async => null);
+    when(
+      () => gamesApi.setGameFavorite(
+        any(),
+        any(),
+        favorite: any(named: 'favorite'),
+      ),
+    ).thenAnswer(
+      (invocation) async => invocation.namedArguments[#favorite] as bool,
+    );
     when(
       () => gamesApi.getGames(any(), system: any(named: 'system')),
     ).thenAnswer((_) async => const []);
@@ -619,6 +632,33 @@ void main() {
     await openPlayerPicker(tester);
 
     expect(find.text('Link RomM to stream this game'), findsOneWidget);
+    debugDefaultTargetPlatformOverride = null;
+  });
+
+  testWidgets('the app bar heart toggles the user\'s RomM favorite', (
+    tester,
+  ) async {
+    debugDefaultTargetPlatformOverride = TargetPlatform.android;
+    tester.view.physicalSize = const Size(1600, 900);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    when(() => gamesApi.getGame('library', 'game')).thenAnswer(
+      (_) async => _gameDetail(favoritesSupported: true),
+    );
+
+    await pumpDetailScreen(tester);
+    await tester.pumpAndSettle();
+
+    expect(find.byIcon(Icons.favorite_border), findsOneWidget);
+    await tester.tap(find.byIcon(Icons.favorite_border));
+    await tester.pumpAndSettle();
+
+    verify(
+      () => gamesApi.setGameFavorite('library', 'game', favorite: true),
+    ).called(1);
+    expect(find.byIcon(Icons.favorite), findsOneWidget);
+    expect(find.byIcon(Icons.favorite_border), findsNothing);
     debugDefaultTargetPlatformOverride = null;
   });
 
