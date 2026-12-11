@@ -218,7 +218,7 @@ class MoonbaseGamesApi implements GamesApi {
     try {
       response = await _dio.get(
         '/Moonfin/Games/${Uri.encodeComponent(libraryId)}/Favorites',
-        queryParameters: {'limit': limit},
+        queryParameters: _withStreamQuery({'limit': limit}),
       );
     } on DioException catch (error) {
       // A plugin without the route has no favorites to offer.
