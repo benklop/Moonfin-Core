@@ -324,6 +324,19 @@ bool get gameStreamingAvailable => !PlatformDetection.isAppleTV;
 bool get canToggleGameBackend =>
     nativeGameBackendSupported && emulatorJsAvailable;
 
+/// Whether this device has both streaming and EmulatorJS to choose between,
+/// which decides if the settings choice is shown.
+bool get canPreferGameStreaming =>
+    gameStreamingAvailable && emulatorJsAvailable;
+
+/// Whether [core] would run in EmulatorJS here and the user's setting puts a
+/// stream ahead of that. A game the native backend plays stays native.
+bool prefersStreamingFor(String core) {
+  if (!canPreferGameStreaming || usesNativeGameBackendFor(core)) return false;
+  if (!GetIt.instance.isRegistered<UserPreferences>()) return false;
+  return GetIt.instance<UserPreferences>().resolvePreferGameStreaming();
+}
+
 /// Whether games play through the native libretro backend right now: forced on
 /// platforms with a single working backend, the user's choice everywhere else.
 /// The single source of truth for routing, save keys, and core support.

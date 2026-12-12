@@ -1050,6 +1050,15 @@ class UserPreferences extends ChangeNotifier {
         PlatformDetection.deviceMemory,
       );
 
+  /// Whether streaming wins over EmulatorJS here. Auto streams on the reduced
+  /// tier, where a WebView running an emulator is more than the device has.
+  bool resolvePreferGameStreaming() => switch (get(preferGameStreaming)) {
+    PreferGameStreaming.always => true,
+    PreferGameStreaming.never => false,
+    PreferGameStreaming.auto =>
+      resolveDevicePerformanceTier() == DevicePerformanceTier.reduced,
+  };
+
   /// Whether a media bar trailer may play here. A device on the reduced tier
   /// keeps the still image, because the decoder is what takes it down.
   bool resolveMediaBarTrailerPreview() => inlinePreviewAllowed(
@@ -1500,6 +1509,16 @@ class UserPreferences extends ChangeNotifier {
   static final useNativeEmulator = Preference(
     key: 'pref_use_native_emulator',
     defaultValue: true,
+  );
+
+  /// Streams a game from RomM where EmulatorJS would otherwise play it. Auto on
+  /// every platform, with the device judged in
+  /// [resolvePreferGameStreaming]. Deliberately not synced: what EmulatorJS
+  /// costs is a fact about the device.
+  static final preferGameStreaming = EnumPreference(
+    key: 'pref_prefer_game_streaming',
+    defaultValue: PreferGameStreaming.auto,
+    values: PreferGameStreaming.values,
   );
 
   /// How the device is held while a game plays, for both game backends.

@@ -83,6 +83,10 @@ class _GameDetailScreenState extends State<GameDetailScreen> with RouteAware {
   GameDetail? _game;
   _SaveReadiness _saveReadiness = _SaveReadiness.checking;
   int _saveCheckGeneration = 0;
+
+  /// Whether the last save check asked RomM's offer rather than the plugin's
+  /// save store.
+  bool _saveCheckedForStream = false;
   bool _hardwareRenderingEnabled = true;
   List<GameSummary> _related = const [];
   String? _artworkScope;
@@ -139,7 +143,14 @@ class _GameDetailScreenState extends State<GameDetailScreen> with RouteAware {
     super.didPopNext();
     _routeIsCovered = false;
     _retroArtworkDataSource?.onRouteReentered();
-    if (mounted) setState(() {});
+    if (!mounted) return;
+    setState(() {});
+    // The settings may have changed what Play does while this page was
+    // covered, and the two players keep their saves in different places.
+    final game = _game;
+    if (game != null && _streams(game) != _saveCheckedForStream) {
+      _retrySaveCheck();
+    }
   }
 
   @override
@@ -329,6 +340,7 @@ class _GameDetailScreenState extends State<GameDetailScreen> with RouteAware {
     if (mounted && _saveReadiness != _SaveReadiness.checking) {
       setState(() => _saveReadiness = _SaveReadiness.checking);
     }
+    _saveCheckedForStream = _streams(game);
     // A stream's progress lives in RomM, so the game's offer already answered
     // this; the plugin's save store holds only this device's own playthroughs.
     if (_streams(game)) {
@@ -2435,13 +2447,18 @@ bool _usesEmulatorJsOverride(GameDetail game) =>
 bool _usesStreamOverride(GameDetail game) =>
     game.userBackendOverride == 'stream' && game.stream?.available == true;
 
-/// Whether Play streams the game from RomM: the user chose it, or it streams
-/// and there's no way to play it on this device.
+/// Whether Play streams the game from RomM: the user chose it, there's no way
+/// to play it on this device, or the settings prefer a stream over EmulatorJS.
+/// Choosing EmulatorJS for this game beats that setting, so the setting only
+/// counts where the server can store that choice.
 bool _streams(GameDetail game) {
   if (game.stream?.available != true || !gameStreamingAvailable) return false;
   return _usesStreamOverride(game) ||
       !PlatformDetection.gamesPlaybackSupported ||
-      !gameCoreSupported(game.core);
+      !gameCoreSupported(game.core) ||
+      (game.supportsBackendOverrides &&
+          !_usesEmulatorJsOverride(game) &&
+          prefersStreamingFor(game.core));
 }
 
 /// A game that streams plays on RomM's container, never the native core, so

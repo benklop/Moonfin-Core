@@ -2314,6 +2314,13 @@ List<_SettingsSearchEntry> _buildSettingsSearchIndex({
         subtitle: l10n.useNativeEmulatorSubtitle,
         keywords: ['games', 'retroarch'],
       ),
+    if (canPreferGameStreaming && gamesOnAnyServer)
+      playback.leaf(
+        'pref_prefer_game_streaming',
+        l10n.preferGameStreaming,
+        subtitle: l10n.preferGameStreamingSubtitle,
+        keywords: ['games', 'romm', 'stream', 'emulatorjs'],
+      ),
     if (usesOnScreenControls)
       playback.leaf(
         'pref_game_playback_orientation',

@@ -6,6 +6,8 @@ import 'package:get_it/get_it.dart';
 import 'package:jellyfin_preference/jellyfin_preference.dart';
 import 'package:mocktail/mocktail.dart';
 import 'package:moonfin/util/game_cores.dart';
+import 'package:moonfin/util/platform_detection.dart';
+import 'package:moonfin/preference/preference_constants.dart';
 import 'package:moonfin/preference/user_preferences.dart';
 import 'package:server_core/server_core.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -239,6 +241,59 @@ void main() {
 
       expect(usesNativeGameBackendFor('atari2600'), isFalse);
       expect(nativeCoreReachable('atari2600'), isTrue);
+    });
+
+    group('prefersStreamingFor', () {
+      Future<void> prefer(PreferGameStreaming value) =>
+          GetIt.instance<UserPreferences>().set(
+            UserPreferences.preferGameStreaming,
+            value,
+          );
+
+      tearDown(() => PlatformDetection.setDeviceMemory(null));
+
+      test('auto leaves a device with enough memory on EmulatorJS', () {
+        PlatformDetection.setDeviceMemory(const {'totalMem': 4294967296});
+
+        expect(prefersStreamingFor('atari2600'), isFalse);
+      });
+
+      test('auto streams on a device short on memory', () {
+        PlatformDetection.setDeviceMemory(const {'totalMem': 900000000});
+
+        expect(prefersStreamingFor('atari2600'), isTrue);
+      });
+
+      test('never keeps a small device on EmulatorJS', () async {
+        PlatformDetection.setDeviceMemory(const {'totalMem': 900000000});
+        await prefer(PreferGameStreaming.never);
+
+        expect(prefersStreamingFor('atari2600'), isFalse);
+      });
+
+      test('always streams on any device', () async {
+        await prefer(PreferGameStreaming.always);
+
+        expect(prefersStreamingFor('atari2600'), isTrue);
+      });
+
+      test('a game the native backend plays stays native', () async {
+        await prefer(PreferGameStreaming.always);
+        await GetIt.instance<PreferenceStore>().setStringList(
+          installedCoresPreferenceKey,
+          ['stella'],
+        );
+
+        expect(prefersStreamingFor('atari2600'), isFalse);
+      });
+
+      test('Linux has no EmulatorJS to prefer a stream over', () async {
+        debugDefaultTargetPlatformOverride = TargetPlatform.linux;
+        await prefer(PreferGameStreaming.always);
+
+        expect(canPreferGameStreaming, isFalse);
+        expect(prefersStreamingFor('atari2600'), isFalse);
+      });
     });
 
     test('nativeCoreReachable is false for an uninstalled core', () {

@@ -11549,6 +11549,14 @@
   "@useNativeEmulatorSubtitle": {
     "description": "Subtitle under the Native Emulation settings toggle. EmulatorJS is a product name and should not be translated."
   },
+  "preferGameStreaming": "Prefer Streaming over EmulatorJS",
+  "@preferGameStreaming": {
+    "description": "Settings title. Chooses whether games that RomM can stream do so instead of running in the EmulatorJS web player. EmulatorJS is a product name and should not be translated. Options are Auto, Always and Never."
+  },
+  "preferGameStreamingSubtitle": "Stream games from RomM when your server offers it, instead of playing them in the EmulatorJS web player. Auto streams on devices short on memory or set to Reduced performance. You can still pick EmulatorJS on a game's page.",
+  "@preferGameStreamingSubtitle": {
+    "description": "Explanation under the Prefer Streaming over EmulatorJS setting. RomM and EmulatorJS are product names and should not be translated."
+  },
   "emulatorCores": "Emulator Cores",
   "emulatorCoresSubtitle": "Download systems to play games natively",
   "emulatorCoresDescription": "Choose which systems to install. Cores are provided by the libretro project and let games run natively instead of in a browser view.",

@@ -84,7 +84,8 @@ class _PlaybackCategoryScreen extends StatelessWidget {
                   ),
                 ],
               ),
-              if ((canToggleGameBackend && _gamesOnAnyServer) ||
+              if (((canToggleGameBackend || canPreferGameStreaming) &&
+                      _gamesOnAnyServer) ||
                   usesNativeGameBackend) ...[
                 _SectionHeader(l10n.games),
                 adaptiveListSection(
@@ -95,6 +96,18 @@ class _PlaybackCategoryScreen extends StatelessWidget {
                         title: l10n.useNativeEmulator,
                         subtitle: l10n.useNativeEmulatorSubtitle,
                         icon: Icons.sports_esports,
+                      ),
+                    if (canPreferGameStreaming && _gamesOnAnyServer)
+                      EnumPreferenceTile<PreferGameStreaming>(
+                        preference: UserPreferences.preferGameStreaming,
+                        title: l10n.preferGameStreaming,
+                        description: l10n.preferGameStreamingSubtitle,
+                        icon: Icons.cloud_outlined,
+                        labelOf: (v) => switch (v) {
+                          PreferGameStreaming.auto => l10n.auto,
+                          PreferGameStreaming.always => l10n.always,
+                          PreferGameStreaming.never => l10n.never,
+                        },
                       ),
                     if (usesOnScreenControls)
                       EnumPreferenceTile<GamePlaybackOrientation>(

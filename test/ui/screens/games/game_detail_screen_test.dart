@@ -12,7 +12,9 @@ import 'package:moonfin/data/services/retro_artwork/retro_artwork_cache.dart';
 import 'package:moonfin/data/services/retro_artwork/retro_artwork_data_source.dart';
 import 'package:moonfin/data/services/retro_artwork/retro_artwork_transport.dart';
 import 'package:moonfin/l10n/app_localizations.dart';
+import 'package:moonfin/preference/preference_constants.dart';
 import 'package:moonfin/preference/user_preferences.dart';
+import 'package:moonfin/ui/navigation/route_lifecycle_observer.dart';
 import 'package:moonfin/ui/screens/games/game_detail_screen.dart';
 import 'package:moonfin/ui/widgets/focus/focusable_button.dart';
 import 'package:moonfin/ui/widgets/game/retro_artwork_image.dart';
@@ -533,6 +535,139 @@ void main() {
     expect(find.text('Eden'), findsOneWidget);
     expect(find.text('EmulatorJS'), findsNothing);
     debugDefaultTargetPlatformOverride = null;
+  });
+
+  group('preferring a stream over EmulatorJS', () {
+    GameDetail psx({
+      String? backend,
+      bool hasSave = false,
+      bool supportsBackendOverrides = true,
+    }) => _gameDetail(
+      title: 'Vagrant Story',
+      system: 'PlayStation',
+      core: 'psx',
+      supportsBackendOverrides: supportsBackendOverrides,
+      userBackendOverride: backend,
+      stream: GameStreamOffer(label: 'DuckStation', hasSave: hasSave),
+    );
+
+    Future<void> open(
+      WidgetTester tester,
+      GameDetail game, {
+      PreferGameStreaming prefer = PreferGameStreaming.always,
+      List<String> installedCores = const [],
+    }) async {
+      debugDefaultTargetPlatformOverride = TargetPlatform.android;
+      tester.view.physicalSize = const Size(1600, 900);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+      await _registerInstalledCores(installedCores);
+      await GetIt.instance<UserPreferences>().set(
+        UserPreferences.preferGameStreaming,
+        prefer,
+      );
+      when(
+        () => gamesApi.getGame('library', 'game'),
+      ).thenAnswer((_) async => game);
+      await pumpDetailScreen(tester);
+    }
+
+    testWidgets('streams a game nobody picked a player for', (tester) async {
+      await open(tester, psx());
+
+      expect(find.text('Streaming'), findsOneWidget);
+      expect(find.text('EmulatorJS'), findsNothing);
+      debugDefaultTargetPlatformOverride = null;
+    });
+
+    testWidgets('auto streams on a device short on memory', (tester) async {
+      PlatformDetection.setDeviceMemory(const {'totalMem': 900000000});
+      addTearDown(() => PlatformDetection.setDeviceMemory(null));
+      await open(tester, psx(), prefer: PreferGameStreaming.auto);
+
+      expect(find.text('Streaming'), findsOneWidget);
+      debugDefaultTargetPlatformOverride = null;
+    });
+
+    testWidgets('EmulatorJS picked for the game wins', (tester) async {
+      await open(tester, psx(backend: 'emulatorjs'));
+
+      expect(find.text('EmulatorJS'), findsOneWidget);
+      expect(find.text('Streaming'), findsNothing);
+      debugDefaultTargetPlatformOverride = null;
+    });
+
+    testWidgets('a server that cannot store the opt-out keeps EmulatorJS', (
+      tester,
+    ) async {
+      await open(tester, psx(supportsBackendOverrides: false));
+
+      expect(find.text('Streaming'), findsNothing);
+      debugDefaultTargetPlatformOverride = null;
+    });
+
+    testWidgets('an installed native core wins', (tester) async {
+      await open(tester, psx(), installedCores: [libretroCoreId('psx')!]);
+
+      expect(find.text('Native core'), findsOneWidget);
+      expect(find.text('Streaming'), findsNothing);
+      debugDefaultTargetPlatformOverride = null;
+    });
+
+    testWidgets('a stream picked for the game survives Never', (tester) async {
+      await open(
+        tester,
+        psx(backend: 'stream'),
+        prefer: PreferGameStreaming.never,
+      );
+
+      expect(find.text('Streaming'), findsOneWidget);
+      debugDefaultTargetPlatformOverride = null;
+    });
+
+    testWidgets('changing the setting over the page checks the other save', (
+      tester,
+    ) async {
+      debugDefaultTargetPlatformOverride = TargetPlatform.android;
+      tester.view.physicalSize = const Size(1600, 900);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+      await _registerInstalledCores(const []);
+      when(
+        () => gamesApi.getGame('library', 'game'),
+      ).thenAnswer((_) async => psx(hasSave: true));
+      final navigator = GlobalKey<NavigatorState>();
+      await tester.pumpWidget(
+        MaterialApp(
+          navigatorKey: navigator,
+          navigatorObservers: [routeLifecycleObserver],
+          localizationsDelegates: AppLocalizations.localizationsDelegates,
+          supportedLocales: AppLocalizations.supportedLocales,
+          home: const GameDetailScreen(libraryId: 'library', gameId: 'game'),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('Continue'), findsNothing);
+
+      unawaited(
+        navigator.currentState!.push(
+          MaterialPageRoute<void>(builder: (_) => const SizedBox()),
+        ),
+      );
+      await tester.pumpAndSettle();
+      await GetIt.instance<UserPreferences>().set(
+        UserPreferences.preferGameStreaming,
+        PreferGameStreaming.always,
+      );
+      navigator.currentState!.pop();
+      await tester.pumpAndSettle();
+
+      expect(find.text('Streaming'), findsOneWidget);
+      expect(find.text('Continue'), findsOneWidget);
+      debugDefaultTargetPlatformOverride = null;
+    });
   });
 
   testWidgets('a stream with progress in RomM offers Continue, not a fresh start',
