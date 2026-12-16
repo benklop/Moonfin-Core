@@ -8,6 +8,7 @@ import 'package:server_core/server_core.dart';
 
 import '../../../auth/repositories/server_repository.dart';
 import '../../../auth/repositories/session_repository.dart';
+import '../../../auth/services/managed_sign_in.dart';
 import '../../../auth/store/authentication_preferences.dart';
 import '../../../auth/store/credential_store.dart';
 import '../../../data/services/connectivity_service.dart';
@@ -106,6 +107,16 @@ class _StartupScreenState extends State<StartupScreen>
       await startPreviewSession();
       return;
     }
+
+    // A device set up for someone else signs its users in before the usual
+    // restore picks one. Bounded, so an unreachable server can't hold the
+    // splash; whatever didn't apply is tried again next launch.
+    try {
+      await GetIt.instance<ManagedSignIn>()
+          .apply()
+          .timeout(const Duration(seconds: 15));
+    } catch (_) {}
+    if (!mounted) return;
 
     if (widget.bootstrapActiveSession && session.activeUserId != null) {
       await _waitForNetworkSettle();

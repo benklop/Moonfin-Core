@@ -6,6 +6,7 @@ import 'package:package_info_plus/package_info_plus.dart' as pkg;
 import 'package:server_core/server_core.dart';
 import 'package:uuid/uuid.dart';
 
+import '../auth/services/managed_provisioning.dart';
 import '../auth/store/authentication_store.dart';
 import '../auth/store/client_certificate_store.dart';
 import '../data/database/database_connection.dart';
@@ -463,6 +464,14 @@ Future<void> configureDependencies() async {
   await migrateTrickplayPreferenceConsolidation(preferenceStore);
 
   var deviceId = preferenceStore.getString('device_id');
+  // A provisioned device signs in with tokens issued for the device ID its
+  // provisioner chose, so it takes that ID. Stored, so the engine that
+  // background audio starts without the activity uses it too.
+  final provisionedDeviceId = (await ManagedProvisioning.read())?.deviceId;
+  if (provisionedDeviceId != null && provisionedDeviceId != deviceId) {
+    deviceId = provisionedDeviceId;
+    await preferenceStore.setString('device_id', deviceId);
+  }
   if (deviceId == null) {
     deviceId = const Uuid().v4();
     await preferenceStore.setString('device_id', deviceId);

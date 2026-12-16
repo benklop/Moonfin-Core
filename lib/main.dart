@@ -15,6 +15,7 @@ import 'package:server_core/server_core.dart' show MoonbaseGamesApi;
 import 'package:window_manager/window_manager.dart';
 
 import 'app.dart';
+import 'auth/services/managed_sign_in.dart';
 import 'data/models/aggregated_item.dart';
 import 'background/watch_next_background.dart' as watch_next_bg;
 import 'data/services/carplay_service.dart';
@@ -986,7 +987,10 @@ void main() async {
 
   await configureDependencies();
   _installCrashHandlers();
-  if (PlatformDetection.isAndroid) _startProcessExitReporter();
+  if (PlatformDetection.isAndroid) {
+    _startProcessExitReporter();
+    GetIt.instance<ManagedSignIn>().listenForChanges();
+  }
   // When the system runs the auto-download refresh task against this
   // engine, the native side retries its call until this handler is bound.
   if (AutoDownloadService.isSupportedPlatform) {

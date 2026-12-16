@@ -319,6 +319,19 @@ class MainActivity : AudioServiceActivity(), GamepadsCompatibleActivity {
         }
     }
 
+    private var provisioningChannel: MethodChannel? = null
+
+    // An MDM changed the managed configuration while the app was open.
+    private val restrictionsReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent) {
+            notifyProvisioningChanged()
+        }
+    }
+
+    private fun notifyProvisioningChanged() {
+        handler.post { provisioningChannel?.invokeMethod("changed", null) }
+    }
+
     private val screenReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
             when (intent?.action) {
@@ -942,6 +955,27 @@ class MainActivity : AudioServiceActivity(), GamepadsCompatibleActivity {
             }
         }
 
+        provisioningChannel = MethodChannel(
+            flutterEngine.dartExecutor.binaryMessenger,
+            ManagedProvisioning.CHANNEL,
+        ).also { channel ->
+            channel.setMethodCallHandler { call, result ->
+                when (call.method) {
+                    "read" -> result.success(ManagedProvisioning.read(applicationContext))
+                    else -> result.notImplemented()
+                }
+            }
+        }
+        ManagedProvisioning.onChanged = ::notifyProvisioningChanged
+        val restrictionsFilter = IntentFilter(Intent.ACTION_APPLICATION_RESTRICTIONS_CHANGED)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            // A system broadcast still reaches a receiver that isn't exported.
+            registerReceiver(restrictionsReceiver, restrictionsFilter, Context.RECEIVER_NOT_EXPORTED)
+        } else {
+            @Suppress("UnspecifiedRegisterReceiverFlag")
+            registerReceiver(restrictionsReceiver, restrictionsFilter)
+        }
+
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             registerReceiver(
                 pipReceiver,
@@ -1233,6 +1267,11 @@ class MainActivity : AudioServiceActivity(), GamepadsCompatibleActivity {
         MediaRouter.getInstance(this).removeCallback(castRouteKeepAlive)
         try { unregisterReceiver(pipReceiver) } catch (_: Exception) {}
         try { unregisterReceiver(screenReceiver) } catch (_: Exception) {}
+        try { unregisterReceiver(restrictionsReceiver) } catch (_: Exception) {}
+        if (ManagedProvisioning.onChanged == ::notifyProvisioningChanged) {
+            ManagedProvisioning.onChanged = null
+        }
+        provisioningChannel?.setMethodCallHandler(null)
         castChannel?.setMethodCallHandler(null)
         castEventsChannel?.setStreamHandler(null)
         unregisterAudioDeviceCallback()

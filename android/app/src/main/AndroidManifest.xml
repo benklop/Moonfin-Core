@@ -305,6 +305,18 @@
 
         <meta-data android:name="com.google.android.gms.car.application"
                    android:resource="@xml/automotive_app_desc"/>
+
+        <!-- Managed configuration for MDM-provisioned sign-in. -->
+        <meta-data
+            android:name="android.content.APP_RESTRICTIONS"
+            android:resource="@xml/app_restrictions" />
+
+        <!-- ADB-only provisioning: exported so the shell can reach it, and
+             every call checks the caller is the shell or root. -->
+        <provider
+            android:name="org.moonfin.androidtv.ProvisioningProvider"
+            android:authorities="${applicationId}.provisioning"
+            android:exported="true" />
     </application>
     <!-- Required to query activities that can process text, see:
          https://developer.android.com/training/package-visibility and

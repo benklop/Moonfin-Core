@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Shown to MDM administrators in their console, not to people using the app. -->
+<resources>
+    <string name="provisioning_server_url_title">Server URL</string>
+    <string name="provisioning_server_url_description">Jellyfin server address the app connects to.</string>
+    <string name="provisioning_device_id_title">Device ID</string>
+    <string name="provisioning_device_id_description">Device ID the access tokens were issued for. The app uses it in place of its own.</string>
+    <string name="provisioning_users_title">Users</string>
+    <string name="provisioning_users_description">Users signed in on this device, each with a user ID and an access token.</string>
+    <string name="provisioning_user_title">User</string>
+    <string name="provisioning_user_id_title">User ID</string>
+    <string name="provisioning_access_token_title">Access token</string>
+    <string name="provisioning_default_user_title">Default user ID</string>
+    <string name="provisioning_default_user_description">User the app opens on after this configuration is applied. Leave empty to keep the last user.</string>
+    <string name="provisioning_revision_title">Configuration revision</string>
+    <string name="provisioning_revision_description">Raise this number to make the app apply the configuration again.</string>
+    <string name="provisioning_lock_title">Lock sign-in</string>
+    <string name="provisioning_lock_description">Hide sign out, add user and server changes, for devices set up for someone else.</string>
+</resources>

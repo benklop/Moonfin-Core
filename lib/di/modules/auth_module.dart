@@ -7,6 +7,7 @@ import '../../auth/repositories/server_repository.dart';
 import '../../auth/repositories/server_user_repository.dart';
 import '../../auth/repositories/session_repository.dart';
 import '../../auth/repositories/user_repository.dart';
+import '../../auth/services/managed_sign_in.dart';
 import '../../auth/store/authentication_preferences.dart';
 import '../../auth/store/authentication_store.dart';
 import '../../data/services/emby_connect_service.dart';
@@ -46,6 +47,16 @@ void registerAuthModule() {
       _getIt(),
       _getIt(),
       _getIt<PluginSyncService>(),
+    ),
+  );
+  _getIt.registerLazySingleton(
+    () => ManagedSignIn(
+      _getIt(),
+      _getIt(),
+      _getIt(),
+      _getIt(),
+      _getIt(),
+      () => _getIt<SessionRepository>(),
     ),
   );
   _getIt.registerLazySingleton(
