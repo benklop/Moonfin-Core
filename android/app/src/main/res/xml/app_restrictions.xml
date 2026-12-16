@@ -29,6 +29,7 @@
             <restriction
                 android:key="access_token"
                 android:restrictionType="hidden"
+                android:defaultValue=""
                 android:title="@string/provisioning_access_token_title" />
         </restriction>
     </restriction>
