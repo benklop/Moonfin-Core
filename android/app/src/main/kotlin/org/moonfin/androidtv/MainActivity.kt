@@ -11,6 +11,7 @@ import android.content.ComponentCallbacks2
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.content.RestrictionsManager
 import android.content.pm.ActivityInfo
 import android.graphics.Bitmap
 import android.graphics.Canvas
@@ -474,6 +475,13 @@ class MainActivity : AudioServiceActivity(), GamepadsCompatibleActivity {
                 "releaseMulticastLock" -> {
                     discoveryMulticastLock?.let { if (it.isHeld) it.release() }
                     result.success(null)
+                }
+                // Set by an MDM, for hands-off sign-in (res/xml/app_restrictions.xml).
+                "managedConfig" -> {
+                    val config = (getSystemService(Context.RESTRICTIONS_SERVICE) as RestrictionsManager)
+                        .applicationRestrictions
+                    result.success(config.keySet().associateWith { config.get(it) }
+                        .filterValues { it is String || it is Int })
                 }
                 "buildFingerprint" -> result.success(Build.FINGERPRINT)
                 "uptimeMillis" -> result.success(SystemClock.uptimeMillis())

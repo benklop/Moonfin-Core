@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Shown to MDM administrators, not in the app. -->
+<resources>
+    <string name="managed_server_url">Server URL</string>
+    <string name="managed_device_id">Device ID</string>
+    <string name="managed_user_count">Users to sign in with Quick Connect</string>
+    <string name="managed_auto_sign_in">Auto sign-in</string>
+    <string-array name="managed_auto_sign_in_entries">
+        <item>Show the user picker</item>
+        <item>Last user</item>
+    </string-array>
+    <string-array name="managed_auto_sign_in_values" translatable="false">
+        <item>disabled</item>
+        <item>last_user</item>
+    </string-array>
+</resources>

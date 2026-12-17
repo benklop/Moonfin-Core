@@ -6,6 +6,7 @@ import 'package:package_info_plus/package_info_plus.dart' as pkg;
 import 'package:server_core/server_core.dart';
 import 'package:uuid/uuid.dart';
 
+import '../auth/services/managed_sign_in.dart';
 import '../auth/store/authentication_store.dart';
 import '../auth/store/client_certificate_store.dart';
 import '../data/database/database_connection.dart';
@@ -462,6 +463,12 @@ Future<void> configureDependencies() async {
   await migrateAudioPassthroughMode(preferenceStore);
   await migrateTrickplayPreferenceConsolidation(preferenceStore);
 
+  // An MDM-provisioned device uses the device ID its Quick Connect grants
+  // name. Stored, so an engine started without the activity uses it too.
+  final managedDeviceId = await ManagedSignIn.managedDeviceId();
+  if (managedDeviceId != null) {
+    await preferenceStore.setString('device_id', managedDeviceId);
+  }
   var deviceId = preferenceStore.getString('device_id');
   if (deviceId == null) {
     deviceId = const Uuid().v4();

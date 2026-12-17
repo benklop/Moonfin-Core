@@ -8,6 +8,7 @@ import 'package:server_core/server_core.dart';
 
 import '../../../auth/repositories/server_repository.dart';
 import '../../../auth/repositories/session_repository.dart';
+import '../../../auth/services/managed_sign_in.dart';
 import '../../../auth/store/authentication_preferences.dart';
 import '../../../auth/store/credential_store.dart';
 import '../../../data/services/connectivity_service.dart';
@@ -106,6 +107,9 @@ class _StartupScreenState extends State<StartupScreen>
       await startPreviewSession();
       return;
     }
+
+    await applyManagedSignIn(GetIt.instance<ManagedSignIn>());
+    if (!mounted) return;
 
     if (widget.bootstrapActiveSession && session.activeUserId != null) {
       await _waitForNetworkSettle();
