@@ -261,8 +261,9 @@ void main() {
       expect(authStore.users.keys, ['a', 'b']);
       expect(authStore.users['a']!.accessToken, 'token-a');
       expect(authStore.users['a']!.canDownload, isTrue);
+      // Opens on the server's user picker rather than on one person.
       expect(authPrefs.savedLastServerId, 'srv');
-      expect(authPrefs.savedLastUserId, 'a');
+      expect(authPrefs.savedLastUserId, isEmpty);
     });
 
     test('an approval landing a moment later is still taken', () async {

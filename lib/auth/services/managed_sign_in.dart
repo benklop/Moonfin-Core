@@ -132,10 +132,10 @@ class ManagedSignIn {
 
     await _store.setStringList(_managedUsersKey, managed.toList());
 
-    // Open on a provisioned user when nobody has been signed in yet.
-    if (added.isNotEmpty && _authPrefs.savedLastUserId.isEmpty) {
+    // Open on the provisioned server's user picker when no server was in use
+    // yet. Nobody is chosen for the people at the TV: they pick themselves.
+    if (added.isNotEmpty && _authPrefs.savedLastServerId.isEmpty) {
       await _authPrefs.setLastServerId(server.id);
-      await _authPrefs.setLastUserId(added.first);
     }
 
     return added.isNotEmpty;
