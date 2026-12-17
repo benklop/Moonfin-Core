@@ -464,8 +464,8 @@ Future<void> configureDependencies() async {
   await migrateTrickplayPreferenceConsolidation(preferenceStore);
 
   var deviceId = preferenceStore.getString('device_id');
-  // A provisioned device signs in with tokens issued for the device ID its
-  // provisioner chose, so it takes that ID. Stored, so the engine that
+  // A provisioned device takes the device ID its provisioner chose, which is
+  // what the server's Quick Connect grants for it name. Stored, so the engine that
   // background audio starts without the activity uses it too.
   final provisionedDeviceId = (await ManagedProvisioning.read())?.deviceId;
   if (provisionedDeviceId != null && provisionedDeviceId != deviceId) {

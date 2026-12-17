@@ -4,16 +4,8 @@ import 'package:flutter/services.dart';
 
 import '../../util/platform_detection.dart';
 
-/// One user a device was provisioned with: a token the server already issued
-/// for this device, so signing in needs no password.
-class ProvisionedUser {
-  final String userId;
-  final String accessToken;
-
-  const ProvisionedUser({required this.userId, required this.accessToken});
-}
-
-/// Sign-in details handed to the app by whoever set the device up.
+/// Sign-in details handed to the app by whoever set the device up. They hold
+/// nothing secret: users are signed in with Jellyfin's own Quick Connect.
 ///
 /// On Android they come from the app's managed configuration, set by an MDM,
 /// or from `adb shell content call` to the provisioning provider when there
@@ -24,8 +16,11 @@ class ManagedProvisioning {
   final String source;
   final String? serverUrl;
   final String? deviceId;
-  final List<ProvisionedUser> users;
-  final String? defaultUserId;
+
+  /// How many users to sign in. Each one takes a Quick Connect request of
+  /// its own, approved on the server (by a pre-armed grant, or by a person
+  /// with the code). No credentials ever reach the device this way.
+  final int userCount;
 
   /// Raised by the provisioner on every change. Null means the details are
   /// applied on every launch.
@@ -39,8 +34,7 @@ class ManagedProvisioning {
     required this.source,
     this.serverUrl,
     this.deviceId,
-    this.users = const [],
-    this.defaultUserId,
+    this.userCount = 0,
     this.revision,
     this.lockServer = false,
   });
@@ -87,27 +81,16 @@ class ManagedProvisioning {
       return trimmed.isEmpty ? null : trimmed;
     }
 
-    final users = <ProvisionedUser>[];
-    final seen = <String>{};
-    final rawUsers = decoded['users'];
-    if (rawUsers is List) {
-      for (final entry in rawUsers) {
-        if (entry is! Map) continue;
-        final userId = text(entry['user_id']);
-        final token = text(entry['access_token']);
-        if (userId == null || token == null) continue;
-        if (!seen.add(userId.toLowerCase())) continue;
-        users.add(ProvisionedUser(userId: userId, accessToken: token));
-      }
-    }
-
-    final rawRevision = decoded['config_revision'];
-    final revision = switch (rawRevision) {
-      final int value => value,
-      final num value => value.toInt(),
-      final String value => int.tryParse(value.trim()),
+    int? number(Object? value) => switch (value) {
+      final int v => v,
+      final num v => v.toInt(),
+      final String v => int.tryParse(v.trim()),
       _ => null,
     };
+
+    final revision = number(decoded['config_revision']);
+    // A handful at most: each is a sign-in request on the server.
+    final userCount = (number(decoded['user_count']) ?? 0).clamp(0, 20);
 
     final lock = decoded['lock_server'];
 
@@ -115,8 +98,7 @@ class ManagedProvisioning {
       source: text(decoded['source']) ?? 'managed',
       serverUrl: text(decoded['server_url']),
       deviceId: text(decoded['device_id']),
-      users: List.unmodifiable(users),
-      defaultUserId: text(decoded['default_user_id']),
+      userCount: userCount,
       revision: revision,
       lockServer: lock == true || lock == 'true',
     );

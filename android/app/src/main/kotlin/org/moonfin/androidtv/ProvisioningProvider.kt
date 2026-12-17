@@ -11,7 +11,7 @@ import android.os.Bundle
  * Lets someone setting up a device over ADB provision sign-in without an MDM:
  *
  *     adb shell content call --uri content://org.moonfin.androidtv.provisioning \
- *         --method apply --arg '{"server_url":"https://...","device_id":"...","users":[...]}'
+ *         --method apply --arg '{"server_url":"https://...","device_id":"...","user_count":2}'
  *     adb shell content call --uri content://org.moonfin.androidtv.provisioning --method clear
  *
  * The provider has to be exported for the shell to reach it, so every call

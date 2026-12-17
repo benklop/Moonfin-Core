@@ -1,37 +1,39 @@
 #!/usr/bin/env python3
 """Provision Moonfin on a device so it opens signed in, with nothing typed on it.
 
-Mints a Jellyfin access token for each user, bound to a device ID you choose,
-and hands the result to Moonfin in one of three ways:
+Nothing secret is sent to the device. Moonfin gets the server URL, the device
+ID to use, and how many users to sign in, and signs each one in with Jellyfin's
+own Quick Connect. This script arms a one-shot grant for each user on the
+server first (Moonbase plugin), so those requests are approved the moment the
+device makes them. A grant is used up by one request and lapses after
+Jellyfin's 10 minute Quick Connect timeout. Without a grant, the device shows
+an ordinary Quick Connect code and is approved the normal way.
 
-  print     write the provisioning JSON to stdout
-  adb       push it with `adb shell content call` (no MDM needed)
-  headwind  save it as Moonfin's managed configuration in Headwind MDM
+Modes:
 
-Tokens are minted with stock Jellyfin (10.9 or later) and an admin API key, by
-running Quick Connect as the device and approving it for each user:
+  print     arm grants, then write Moonfin's configuration to stdout
+  adb       arm grants, then push the configuration over adb (no MDM needed)
+  headwind  arm grants, then save it as Moonfin's managed configuration in
+            Headwind MDM, which tells the device to apply it
+  arm       only arm grants (for a device already configured)
+  revoke    sign every user out of the device
 
-  POST /QuickConnect/Initiate                       as the device
-  POST /QuickConnect/Authorize?code=..&userId=..    with the API key
-  POST /Users/AuthenticateWithQuickConnect          returns the user's token
-
-No password is involved, so LDAP and SSO users work. Quick Connect must be on
-(Dashboard > General). Each token is an ordinary session token for that user on
-that device ID, listed and revocable under Dashboard > Devices.
+Needs Jellyfin 10.10 or later with Quick Connect on (Dashboard > General), the
+Moonbase plugin for grants, and an admin API key (Dashboard > API Keys).
 
 Examples:
 
-  export JELLYFIN_API_KEY=...            # Dashboard > API Keys
+  export JELLYFIN_API_KEY=...
   moonfin_provision.py --server https://jellyfin.example \\
-      --device-id living-room-tv --user alice --user bob --default-user alice \\
-      adb --serial 192.168.1.50:5555
+      --device-id living-room-tv --user alice --user bob \\
+      --network 100.101.102.103 adb --serial 192.168.1.50:5555
 
   export HEADWIND_PASSWORD=...
   moonfin_provision.py --server https://jellyfin.example \\
-      --device-id hmdm-12 --user alice --lock \\
+      --device-id hmdm-12 --user alice --network 192.168.8.0/24 --lock \\
       headwind --url https://mdm.example --login admin --device 12
 
-  # Revoke every token on a device (lost or given away):
+  # Sign everyone out of a device (lost or given away):
   moonfin_provision.py --server https://jellyfin.example --device-id hmdm-12 revoke
 
 Only the Python standard library is used.
@@ -52,7 +54,6 @@ import urllib.parse
 import urllib.request
 
 MOONFIN_PACKAGE = "org.moonfin.androidtv"
-CLIENT_NAME = "Moonfin"
 MANAGED_CONFIG_SETTING = "managedConfig"
 
 
@@ -101,18 +102,6 @@ class Jellyfin:
     def _admin_headers(self):
         return {"Authorization": f'MediaBrowser Token="{self.api_key}"'}
 
-    @staticmethod
-    def _device_headers(device_id, device_name, version, token=None):
-        fields = [
-            f'Client="{CLIENT_NAME}"',
-            f'Device="{device_name}"',
-            f'DeviceId="{device_id}"',
-            f'Version="{version}"',
-        ]
-        if token:
-            fields.append(f'Token="{token}"')
-        return {"Authorization": "MediaBrowser " + ", ".join(fields)}
-
     def _url(self, path, **query):
         url = self.server + path
         if query:
@@ -136,50 +125,48 @@ class Jellyfin:
             if user is None:
                 raise ProvisionError(
                     f"No Jellyfin user named {name!r}. An LDAP or SSO user must sign in "
-                    "once, or be synced, before a token can be issued for them."
+                    "once, or be synced, before they can be provisioned."
                 )
             if (user.get("Policy") or {}).get("IsDisabled"):
                 raise ProvisionError(f"Jellyfin user {name!r} is disabled.")
             resolved.append((user["Id"], user["Name"]))
         return resolved
 
-    def mint_token(self, user_id, device_id, device_name, version):
-        """Issues a token for user_id on device_id. Re-running replaces the old one."""
-        device = self._device_headers(device_id, device_name, version)
-        started = _request("POST", self._url("/QuickConnect/Initiate"), device)
-        if not isinstance(started, dict) or "Code" not in started:
-            raise ProvisionError(f"Unexpected Quick Connect answer: {started!r}")
-        approved = _request(
-            "POST",
-            self._url("/QuickConnect/Authorize", code=started["Code"], userId=user_id),
-            self._admin_headers(),
-        )
-        if approved is not True:
-            raise ProvisionError(f"Quick Connect approval for {user_id} was refused.")
-        result = _request(
-            "POST",
-            self._url("/Users/AuthenticateWithQuickConnect"),
-            device,
-            {"Secret": started["Secret"]},
-        )
-        token = (result or {}).get("AccessToken")
-        if not token:
-            raise ProvisionError(f"No token came back for {user_id}.")
-        return token
+    def device_users(self, device_id):
+        """IDs of users already signed in on device_id."""
+        answer = _request("GET", self._url("/Devices"), self._admin_headers()) or {}
+        return {
+            (d.get("LastUserId") or "").lower().replace("-", "")
+            for d in answer.get("Items", [])
+            if d.get("Id") == device_id and d.get("LastUserId")
+        }
 
-    def revoke_token(self, token, device_id, device_name, version):
-        """Ends one session token, leaving other users on the device alone."""
-        headers = self._device_headers(device_id, device_name, version, token=token)
+    def arm_grants(self, device_id, networks, user_ids, label):
+        """Arms one Moonbase grant per user, approved in the order given."""
         try:
-            _request("POST", self._url("/Sessions/Logout"), headers)
+            answer = _request(
+                "POST",
+                self._url("/Moonfin/Admin/QuickConnect/Grants"),
+                self._admin_headers(),
+                {"deviceId": device_id, "networks": networks, "userIds": user_ids, "label": label},
+            )
         except ProvisionError as e:
-            # Already gone (401) is what we wanted anyway.
-            if "HTTP 401" not in str(e):
-                raise
+            if "HTTP 404" in str(e):
+                raise ProvisionError(
+                    "The server has no Quick Connect grants. Install or update the Moonbase plugin."
+                ) from e
+            raise
+        return (answer or {}).get("grants", [])
 
     def revoke_device(self, device_id):
-        """Ends every user's token on the device."""
-        _request("DELETE", self._url("/Devices", id=device_id), self._admin_headers())
+        """Ends every user's token on the device. False when none was signed in."""
+        try:
+            _request("DELETE", self._url("/Devices", id=device_id), self._admin_headers())
+        except ProvisionError as e:
+            if "HTTP 404" in str(e):
+                return False
+            raise
+        return True
 
 
 # --------------------------------------------------------------------------- #
@@ -248,31 +235,36 @@ def _moonfin_setting(settings, package):
 # --------------------------------------------------------------------------- #
 
 
-def build_config(args, users):
-    config = {
+def build_config(args, user_count):
+    return {
         "server_url": args.server.rstrip("/"),
         "device_id": args.device_id,
-        "users": [{"user_id": uid, "access_token": token} for uid, _, token in users],
+        "user_count": user_count,
+        # A new revision is a change, so a running app applies it right away.
         "config_revision": args.revision if args.revision is not None else int(time.time()),
         "lock_server": bool(args.lock),
     }
-    if args.default_user:
-        wanted = args.default_user.lower()
-        match = [uid for uid, name, _ in users if name.lower() == wanted or uid.lower() == wanted]
-        if not match:
-            raise ProvisionError(f"--default-user {args.default_user!r} is not one of --user.")
-        config["default_user_id"] = match[0]
-    return config
 
 
-def mint_all(jellyfin, args):
+def arm_all(jellyfin, args):
+    """Arms grants for the listed users not yet signed in on the device."""
     jellyfin.check_quick_connect()
-    users = []
-    for user_id, name in jellyfin.resolve_users(args.user):
-        token = jellyfin.mint_token(user_id, args.device_id, args.device_name, args.client_version)
-        print(f"Issued a token for {name} on {args.device_id}", file=sys.stderr)
-        users.append((user_id, name, token))
-    return users
+    users = jellyfin.resolve_users(args.user)
+    present = jellyfin.device_users(args.device_id)
+    missing = [(uid, name) for uid, name in users if uid.lower().replace("-", "") not in present]
+    for uid, name in users:
+        if (uid, name) not in missing:
+            print(f"{name} is already signed in on {args.device_id}", file=sys.stderr)
+    if missing:
+        if not args.network:
+            raise ProvisionError("Pass --network with the address or range the device calls from.")
+        grants = jellyfin.arm_grants(
+            args.device_id, args.network, [uid for uid, _ in missing], args.label or args.device_id
+        )
+        expires = grants[0].get("ExpiresUtc", "") if grants else ""
+        names = ", ".join(name for _, name in missing)
+        print(f"Armed grants for {names} on {args.device_id} until {expires}", file=sys.stderr)
+    return len(users)
 
 
 def deliver_adb(args, config):
@@ -293,10 +285,10 @@ def deliver_adb(args, config):
     output = (result.stdout + result.stderr).strip()
     if result.returncode != 0 or "Exception" in output or "ok=true" not in output:
         raise ProvisionError(f"adb provisioning failed: {output or result.returncode}")
-    print(f"Provisioned {args.package} over adb. Launch Moonfin to apply.", file=sys.stderr)
+    print(f"Provisioned {args.package} over adb. Moonfin signs in on its next launch.", file=sys.stderr)
 
 
-def deliver_headwind(args, config, jellyfin):
+def deliver_headwind(args, config):
     password = args.password or os.environ.get("HEADWIND_PASSWORD")
     if not password:
         raise ProvisionError("Set HEADWIND_PASSWORD or pass --password.")
@@ -305,21 +297,7 @@ def deliver_headwind(args, config, jellyfin):
     app_id = headwind.application_id(args.package)
     settings = headwind.settings(device)
 
-    # Tokens of users this run no longer lists are ended on the server, so a
-    # person taken off a shared TV can't keep using it.
     previous = _moonfin_setting(settings, args.package)
-    if previous:
-        try:
-            old = json.loads(previous.get("value") or "{}")
-        except ValueError:
-            old = {}
-        kept = {u["user_id"] for u in config["users"]}
-        for entry in old.get("users", []):
-            if entry.get("user_id") not in kept and entry.get("access_token"):
-                jellyfin.revoke_token(
-                    entry["access_token"], config["device_id"], args.device_name, args.client_version
-                )
-                print(f"Revoked the token of withdrawn user {entry.get('user_id')}", file=sys.stderr)
 
     # Saving replaces every device-level setting, so the others go back as they were.
     others = [s for s in settings if s is not previous]
@@ -350,18 +328,23 @@ def main(argv=None):
         default=os.environ.get("JELLYFIN_API_KEY"),
         help="Jellyfin admin API key (default: $JELLYFIN_API_KEY)",
     )
-    parser.add_argument("--device-id", required=True, help="Jellyfin device ID the tokens are bound to")
-    parser.add_argument("--device-name", help="Name shown in Dashboard > Devices (default: the device ID)")
+    parser.add_argument("--device-id", required=True, help="Device ID Moonfin uses on this device")
     parser.add_argument("--user", action="append", default=[], help="Jellyfin user name or ID; repeat for more")
-    parser.add_argument("--default-user", help="User Moonfin opens on")
+    parser.add_argument(
+        "--network",
+        action="append",
+        default=[],
+        help="IP or CIDR range the device calls Jellyfin from; repeat for more",
+    )
+    parser.add_argument("--label", help="Label for the grants on Moonbase's admin page")
+    parser.add_argument("--no-arm", action="store_true", help="Send the configuration without arming grants")
     parser.add_argument("--revision", type=int, help="config_revision (default: current Unix time)")
     parser.add_argument("--lock", action="store_true", help="Hide sign out, add user and server changes")
-    parser.add_argument("--client-version", default="1.0.0", help="Version reported while minting tokens")
     parser.add_argument("--package", default=MOONFIN_PACKAGE, help="Moonfin's application ID")
 
     modes = parser.add_subparsers(dest="mode", required=True)
-    modes.add_parser("print", help="Print the provisioning JSON")
-    adb = modes.add_parser("adb", help="Push the provisioning over adb")
+    modes.add_parser("print", help="Print Moonfin's configuration")
+    adb = modes.add_parser("adb", help="Push the configuration over adb")
     adb.add_argument("--serial", help="adb device serial, such as 192.168.1.50:5555")
     adb.add_argument("--adb", default="adb", help="adb executable")
     hw = modes.add_parser("headwind", help="Save it as managed configuration in Headwind MDM")
@@ -369,10 +352,10 @@ def main(argv=None):
     hw.add_argument("--login", required=True, help="Headwind admin login")
     hw.add_argument("--password", help="Headwind password (default: $HEADWIND_PASSWORD)")
     hw.add_argument("--device", required=True, help="Headwind device number")
-    modes.add_parser("revoke", help="End every token on --device-id")
+    modes.add_parser("arm", help="Only arm grants, for a device already configured")
+    modes.add_parser("revoke", help="Sign every user out of --device-id")
 
     args = parser.parse_args(argv)
-    args.device_name = args.device_name or args.device_id
 
     try:
         if not args.api_key:
@@ -380,25 +363,32 @@ def main(argv=None):
         jellyfin = Jellyfin(args.server, args.api_key)
 
         if args.mode == "revoke":
-            jellyfin.revoke_device(args.device_id)
-            print(f"Ended every token on {args.device_id}.", file=sys.stderr)
+            if jellyfin.revoke_device(args.device_id):
+                print(f"Signed every user out of {args.device_id}.", file=sys.stderr)
+            else:
+                print(f"Nobody is signed in on {args.device_id}.", file=sys.stderr)
             return 0
 
         if not args.user:
             raise ProvisionError("Name at least one --user.")
-        if args.default_user and args.default_user.lower() not in {
-            u.lower() for u in args.user
-        }:
-            raise ProvisionError(f"--default-user {args.default_user!r} is not one of --user.")
-        config = build_config(args, mint_all(jellyfin, args))
 
+        if args.no_arm:
+            if args.mode == "arm":
+                raise ProvisionError("--no-arm leaves the arm mode nothing to do.")
+            user_count = len(jellyfin.resolve_users(args.user))
+        else:
+            user_count = arm_all(jellyfin, args)
+        if args.mode == "arm":
+            return 0
+
+        config = build_config(args, user_count)
         if args.mode == "print":
             json.dump(config, sys.stdout, indent=2)
             print()
         elif args.mode == "adb":
             deliver_adb(args, config)
         elif args.mode == "headwind":
-            deliver_headwind(args, config, jellyfin)
+            deliver_headwind(args, config)
         return 0
     except ProvisionError as e:
         print(f"error: {e}", file=sys.stderr)

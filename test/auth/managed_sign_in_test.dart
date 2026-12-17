@@ -52,6 +52,10 @@ class _AuthStore extends Fake implements AuthenticationStore {
   final users = <String, PrivateUser>{};
 
   @override
+  List<PrivateUser> getUsers(String serverId) =>
+      users.values.where((u) => u.serverId == serverId).toList();
+
+  @override
   Future<void> putUser(PrivateUser user) async => users[user.id] = user;
 
   @override
@@ -76,235 +80,295 @@ class _Session extends Fake implements SessionRepository {
   }
 }
 
-class _UsersApi extends Fake implements UsersApi {
-  final _Client client;
-  _UsersApi(this.client);
+/// Stands in for Jellyfin's Quick Connect with grants armed on the server:
+/// each request is approved as the next user in [grants] until none are left.
+class _QuickConnect {
+  final List<String> grants;
+  int started = 0;
+  int checked = 0;
 
-  @override
-  Future<ServerUser> getCurrentUser() async {
-    final owner = client.tokens[client.accessToken];
-    if (owner == null) throw Exception('401');
-    return ServerUser(id: owner, name: 'Name of $owner');
+  /// Approve on the first status check rather than at the start.
+  bool approveLate = false;
+  final _pending = <String, String?>{};
+
+  _QuickConnect(List<String> grants) : grants = List.of(grants);
+
+  Map<String, dynamic> initiate() {
+    final secret = 'secret-${started++}';
+    final user = grants.isEmpty ? null : grants.removeAt(0);
+    _pending[secret] = user;
+    return {
+      'Code': '00000$started',
+      'Secret': secret,
+      'Authenticated': user != null && !approveLate,
+    };
+  }
+
+  Map<String, dynamic> check(String secret) {
+    checked++;
+    return {'Authenticated': _pending[secret] != null};
+  }
+
+  Map<String, dynamic> authenticate(String secret) {
+    final user = _pending.remove(secret);
+    if (user == null) throw Exception('401');
+    return {
+      'AccessToken': 'token-$user',
+      'User': {
+        'Id': user,
+        'Name': 'Name of $user',
+        'Policy': {'IsAdministrator': false, 'EnableContentDownloading': true},
+      },
+    };
   }
 }
 
+class _AuthApi extends Fake implements AuthApi {
+  final _QuickConnect qc;
+  _AuthApi(this.qc);
+
+  @override
+  Future<Map<String, dynamic>> initiateQuickConnect() async => qc.initiate();
+
+  @override
+  Future<Map<String, dynamic>> checkQuickConnect(String secret) async =>
+      qc.check(secret);
+
+  @override
+  Future<Map<String, dynamic>> authenticateWithQuickConnect(
+    String secret,
+  ) async => qc.authenticate(secret);
+}
+
 class _Client extends Fake implements MediaServerClient {
-  final Map<String, String> tokens;
-  _Client(this.tokens);
+  final _QuickConnect qc;
+  _Client(this.qc);
 
   @override
-  String? accessToken;
-
-  @override
-  String? userId;
-
-  @override
-  UsersApi get usersApi => _UsersApi(this);
+  AuthApi get authApi => _AuthApi(qc);
 }
 
 class _Factory extends Fake implements MediaServerClientFactory {
-  final Map<String, String> tokens;
-  _Factory(this.tokens);
+  final _QuickConnect qc;
+  _Factory(this.qc);
 
   @override
   MediaServerClient getClient({
     required String serverId,
     required ServerType serverType,
     required String baseUrl,
-  }) => _Client(tokens);
+  }) => _Client(qc);
 
   @override
   void removeClient(String serverId) {}
 }
 
 String _config({
-  List<Map<String, String>> users = const [],
+  int userCount = 1,
   int? revision = 1,
-  String? defaultUser,
   bool lock = false,
   String source = 'managed',
 }) => jsonEncode({
   'source': source,
   'server_url': _url,
   'device_id': 'mdm-7',
-  'users': users,
-  'default_user_id': ?defaultUser,
+  'user_count': userCount,
   'config_revision': ?revision,
   'lock_server': lock,
 });
 
-Map<String, String> _user(String id) => {
-  'user_id': id,
-  'access_token': 'token-$id',
-};
-
 void main() {
-  group('ManagedProvisioning.parse', () {
-    test('reads every key', () {
-      final parsed = ManagedProvisioning.parse(
-        _config(
-          users: [_user('a'), _user('b')],
-          revision: 4,
-          defaultUser: 'b',
-          lock: true,
-        ),
-      )!;
-      expect(parsed.source, 'managed');
-      expect(parsed.serverUrl, _url);
-      expect(parsed.deviceId, 'mdm-7');
-      expect(parsed.users.map((u) => u.userId), ['a', 'b']);
-      expect(parsed.users.first.accessToken, 'token-a');
-      expect(parsed.defaultUserId, 'b');
-      expect(parsed.revision, 4);
-      expect(parsed.lockServer, isTrue);
-    });
+  late _Servers servers;
+  late _AuthStore authStore;
+  late _Session session;
+  late PreferenceStore store;
+  late AuthenticationPreferences authPrefs;
+  late _QuickConnect qc;
+  String? config;
 
-    test('skips incomplete and repeated users', () {
+  ManagedSignIn build() => ManagedSignIn(
+    servers,
+    authStore,
+    authPrefs,
+    store,
+    _Factory(qc),
+    () => session,
+    read: () async => ManagedProvisioning.parse(config),
+    wait: (_) async {},
+  );
+
+  setUp(() async {
+    SharedPreferences.setMockInitialValues({});
+    store = PreferenceStore();
+    await store.init();
+    authPrefs = AuthenticationPreferences(store);
+    servers = _Servers();
+    authStore = _AuthStore();
+    session = _Session();
+    qc = _QuickConnect(['a', 'b']);
+    config = null;
+  });
+
+  group('parse', () {
+    test('reads the keys and ignores secrets that are no longer used', () {
       final parsed = ManagedProvisioning.parse(jsonEncode({
+        'server_url': ' $_url ',
+        'device_id': 'mdm-7',
+        'user_count': 2,
+        'config_revision': '5',
+        'lock_server': 'true',
         'users': [
-          {'user_id': 'a'},
-          {'access_token': 't'},
-          _user('b'),
-          {'user_id': 'B', 'access_token': 'other'},
-          'nonsense',
+          {'user_id': 'a', 'access_token': 'old'},
         ],
       }))!;
-      expect(parsed.users.map((u) => u.userId), ['b']);
+      expect(parsed.serverUrl, _url);
+      expect(parsed.deviceId, 'mdm-7');
+      expect(parsed.userCount, 2);
+      expect(parsed.revision, 5);
+      expect(parsed.lockServer, isTrue);
+      expect(parsed.source, 'managed');
     });
 
-    test('accepts a revision sent as text', () {
-      final parsed = ManagedProvisioning.parse('{"config_revision":"12"}')!;
-      expect(parsed.revision, 12);
+    test('user_count is clamped and defaults to none', () {
+      expect(ManagedProvisioning.parse('{"user_count": 500}')!.userCount, 20);
+      expect(ManagedProvisioning.parse('{"user_count": -3}')!.userCount, 0);
+      expect(ManagedProvisioning.parse('{"user_count": "2"}')!.userCount, 2);
+      expect(ManagedProvisioning.parse('{}')!.userCount, 0);
     });
 
-    test('returns null for nothing usable', () {
+    test('unusable input is no provisioning', () {
       expect(ManagedProvisioning.parse(null), isNull);
       expect(ManagedProvisioning.parse(''), isNull);
       expect(ManagedProvisioning.parse('not json'), isNull);
-      expect(ManagedProvisioning.parse('[1,2]'), isNull);
+      expect(ManagedProvisioning.parse('[1, 2]'), isNull);
     });
   });
 
-  group('ManagedSignIn', () {
-    late PreferenceStore store;
-    late AuthenticationPreferences authPrefs;
-    late _Servers servers;
-    late _AuthStore authStore;
-    late _Session session;
-    late Map<String, String> validTokens;
-    String? config;
-
-    ManagedSignIn build() => ManagedSignIn(
-      servers,
-      authStore,
-      authPrefs,
-      store,
-      _Factory(validTokens),
-      () => session,
-      read: () async => ManagedProvisioning.parse(config),
-    );
-
-    setUp(() async {
-      SharedPreferences.setMockInitialValues({});
-      store = PreferenceStore();
-      await store.init();
-      authPrefs = AuthenticationPreferences(store);
-      servers = _Servers();
-      authStore = _AuthStore();
-      session = _Session();
-      validTokens = {'token-a': 'a', 'token-b': 'b'};
-      config = null;
-    });
-
-    test('signs in every provisioned user and opens on the default', () async {
-      config = _config(users: [_user('a'), _user('b')], defaultUser: 'b');
-      final changed = await build().apply();
-
-      expect(changed, isTrue);
-      expect(servers.added, 1);
-      expect(authStore.users.keys, unorderedEquals(['a', 'b']));
-      expect(authStore.users['a']!.accessToken, 'token-a');
-      expect(authStore.users['a']!.name, 'Name of a');
-      expect(authPrefs.savedLastServerId, 'srv');
-      expect(authPrefs.savedLastUserId, 'b');
-    });
-
-    test('does nothing again for the same revision', () async {
-      config = _config(users: [_user('a')]);
-      await build().apply();
-      authStore.users.clear();
-
+  group('apply', () {
+    test('nothing happens without provisioning', () async {
       expect(await build().apply(), isFalse);
-      expect(authStore.users, isEmpty);
+      expect(qc.started, 0);
+      expect(servers.added, 0);
     });
 
-    test('a new revision drops a user that was withdrawn', () async {
-      config = _config(users: [_user('a'), _user('b')]);
+    test('signs in each user with an approved Quick Connect request', () async {
+      config = _config(userCount: 2);
+
+      expect(await build().apply(), isTrue);
+
+      expect(servers.added, 1);
+      expect(qc.started, 2);
+      expect(authStore.users.keys, ['a', 'b']);
+      expect(authStore.users['a']!.accessToken, 'token-a');
+      expect(authStore.users['a']!.canDownload, isTrue);
+      expect(authPrefs.savedLastServerId, 'srv');
+      expect(authPrefs.savedLastUserId, 'a');
+    });
+
+    test('an approval landing a moment later is still taken', () async {
+      config = _config();
+      qc.approveLate = true;
+
       await build().apply();
 
-      config = _config(users: [_user('a')], revision: 2);
-      expect(await build().apply(), isTrue);
+      expect(qc.checked, 1);
       expect(authStore.users.keys, ['a']);
     });
 
-    test('withdrawing the active user ends that session', () async {
-      config = _config(users: [_user('a'), _user('b')]);
-      await build().apply();
-      session.active = 'b';
+    test('an unapproved request is left to the normal sign-in', () async {
+      config = _config(userCount: 3);
 
-      config = _config(users: [_user('a')], revision: 2);
       await build().apply();
-      expect(session.destroyed, 1);
+
+      // Two grants: two users, then one request nobody approved, then stop.
+      expect(qc.started, 3);
+      expect(qc.checked, 3);
+      expect(authStore.users.keys, ['a', 'b']);
     });
 
-    test('removing the provisioning signs its users out', () async {
-      config = _config(users: [_user('a')]);
-      await build().apply();
+    test('users already signed in are not requested again', () async {
+      config = _config(userCount: 2);
+      final signIn = build();
+      await signIn.apply();
+      qc.grants.add('c');
 
-      config = null;
-      expect(await build().apply(), isTrue);
-      expect(authStore.users, isEmpty);
+      expect(await signIn.apply(), isFalse);
+      expect(qc.started, 2);
     });
 
-    test('leaves users added by hand alone', () async {
-      authStore.users['manual'] = PrivateUser(
-        id: 'manual',
-        name: 'Manual',
+    test('a user signed out on the device is requested again', () async {
+      config = _config(userCount: 2);
+      final signIn = build();
+      await signIn.apply();
+      authStore.users.remove('b');
+      qc.grants.add('b');
+
+      expect(await signIn.apply(), isTrue);
+      expect(authStore.users.keys, unorderedEquals(['a', 'b']));
+    });
+
+    test('an approval for a user already here stops the loop', () async {
+      config = _config(userCount: 2);
+      qc = _QuickConnect(['a', 'a', 'a']);
+
+      await build().apply();
+
+      expect(qc.started, 2);
+      expect(authStore.users.keys, ['a']);
+    });
+
+    test('users added by hand are not counted or touched', () async {
+      authStore.users['me'] = PrivateUser(
+        id: 'me',
+        name: 'Me',
         serverId: 'srv',
-        accessToken: 'x',
+        accessToken: 't',
         lastUsed: DateTime(2026),
       );
-      config = _config(users: [_user('a')]);
+      servers.known.add(_server);
+      await authPrefs.setLastUserId('me');
+      config = _config(userCount: 1);
+
       await build().apply();
+
+      expect(authStore.users.keys, unorderedEquals(['me', 'a']));
+      expect(authPrefs.savedLastUserId, 'me');
+
       config = null;
       await build().apply();
-      expect(authStore.users.keys, ['manual']);
+      expect(authStore.users.keys, ['me']);
     });
 
-    test('a refused token is skipped and retried next launch', () async {
-      validTokens.remove('token-b');
-      config = _config(users: [_user('a'), _user('b')]);
-      await build().apply();
-      expect(authStore.users.keys, ['a']);
-
-      validTokens['token-b'] = 'b';
-      await build().apply();
-      expect(authStore.users.keys, unorderedEquals(['a', 'b']));
-    });
-
-    test('a token for another user is refused', () async {
-      validTokens['token-a'] = 'someone-else';
-      config = _config(users: [_user('a')]);
-      await build().apply();
-      expect(authStore.users, isEmpty);
-    });
-
-    test('reports the lock', () async {
-      config = _config(users: [_user('a')], lock: true);
+    test('withdrawing the provisioning signs its users out', () async {
+      config = _config(userCount: 2);
       final signIn = build();
-      expect(signIn.isLocked, isFalse);
+      await signIn.apply();
+      session.active = 'a';
+
+      config = _config(userCount: 0);
+      expect(await signIn.apply(), isTrue);
+
+      // The active user goes through the session, the other straight out.
+      expect(session.destroyed, 1);
+      expect(authStore.users.keys, isNot(contains('b')));
+    });
+
+    test('lock follows the provisioning', () async {
+      config = _config(lock: true);
+      final signIn = build();
       await signIn.apply();
       expect(signIn.isLocked, isTrue);
+
+      config = null;
+      await signIn.apply();
+      expect(signIn.isLocked, isFalse);
+    });
+
+    test('concurrent calls share one run', () async {
+      config = _config(userCount: 2);
+      final signIn = build();
+      await Future.wait([signIn.apply(), signIn.apply()]);
+      expect(qc.started, 2);
     });
   });
 }

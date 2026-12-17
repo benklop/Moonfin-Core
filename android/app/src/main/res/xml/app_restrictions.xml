@@ -1,7 +1,9 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!-- Managed configuration an MDM can set to sign the app in without anyone
-     typing on the device. ManagedProvisioning.kt reads it, and adb can hand
-     the same keys to ProvisioningProvider.kt instead. -->
+     typing on the device. It holds nothing secret: the app signs each user in
+     with Jellyfin's own Quick Connect, which the server approves. Keep it that
+     way, since an MDM may send it in the clear. ManagedProvisioning.kt reads
+     it, and adb can hand the same keys to ProvisioningProvider.kt instead. -->
 <restrictions xmlns:android="http://schemas.android.com/apk/res/android">
     <restriction
         android:key="server_url"
@@ -14,30 +16,11 @@
         android:title="@string/provisioning_device_id_title"
         android:description="@string/provisioning_device_id_description" />
     <restriction
-        android:key="users"
-        android:restrictionType="bundle_array"
-        android:title="@string/provisioning_users_title"
-        android:description="@string/provisioning_users_description">
-        <restriction
-            android:key="user"
-            android:restrictionType="bundle"
-            android:title="@string/provisioning_user_title">
-            <restriction
-                android:key="user_id"
-                android:restrictionType="string"
-                android:title="@string/provisioning_user_id_title" />
-            <restriction
-                android:key="access_token"
-                android:restrictionType="hidden"
-                android:defaultValue=""
-                android:title="@string/provisioning_access_token_title" />
-        </restriction>
-    </restriction>
-    <restriction
-        android:key="default_user_id"
-        android:restrictionType="string"
-        android:title="@string/provisioning_default_user_title"
-        android:description="@string/provisioning_default_user_description" />
+        android:key="user_count"
+        android:restrictionType="integer"
+        android:defaultValue="0"
+        android:title="@string/provisioning_user_count_title"
+        android:description="@string/provisioning_user_count_description" />
     <restriction
         android:key="config_revision"
         android:restrictionType="integer"

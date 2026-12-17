@@ -1,6 +1,7 @@
 import 'package:get_it/get_it.dart';
 import 'package:jellyfin_preference/jellyfin_preference.dart';
 import 'package:logger/logger.dart';
+import 'package:server_core/server_core.dart';
 
 import '../../data/services/media_server_client_factory.dart';
 import '../../util/server_url.dart';
@@ -12,12 +13,19 @@ import '../store/authentication_preferences.dart';
 import '../store/authentication_store.dart';
 import 'managed_provisioning.dart';
 
-/// Signs the device in with the users it was provisioned with, so a TV set up
-/// for someone else opens on their account without a login screen.
+/// Signs a device that was set up for someone else in, without a login
+/// screen and without any credentials in its configuration.
 ///
-/// The users are stored like any other signed-in user. Those added this way
-/// are remembered, so that a user later withdrawn from the provisioning is
-/// signed out again, while users someone added by hand are left alone.
+/// The provisioning says which server to use and how many users to sign in.
+/// For each user still missing, the app starts an ordinary Jellyfin Quick
+/// Connect request. If the server approves it straight away (for instance
+/// because its admin armed a grant for this device), the user is stored like
+/// any other. If not, nothing more happens here, and the person signs in the
+/// normal way, Quick Connect code included.
+///
+/// Users added this way are remembered, so they are signed out again when
+/// the provisioning is withdrawn, while users someone added by hand are left
+/// alone.
 class ManagedSignIn {
   final ServerRepository _serverRepo;
   final AuthenticationStore _authStore;
@@ -26,11 +34,17 @@ class ManagedSignIn {
   final MediaServerClientFactory _clientFactory;
   final SessionRepository Function() _session;
   final Future<ManagedProvisioning?> Function() _read;
+  final Future<void> Function(Duration) _wait;
 
   final _logger = Logger();
 
-  static const _appliedKey = 'managed_provisioning_applied';
   static const _managedUsersKey = 'managed_provisioning_users';
+
+  /// How often, and how far apart, a request is checked for approval after
+  /// it was started. An armed grant approves it before the start returns, so
+  /// this only covers approvals that land a moment later.
+  static const _checks = 3;
+  static const _checkInterval = Duration(seconds: 1);
 
   ManagedProvisioning? _current;
   Future<bool>? _inFlight;
@@ -43,7 +57,9 @@ class ManagedSignIn {
     this._clientFactory,
     this._session, {
     Future<ManagedProvisioning?> Function()? read,
-  }) : _read = read ?? ManagedProvisioning.read;
+    Future<void> Function(Duration)? wait,
+  }) : _read = read ?? ManagedProvisioning.read,
+       _wait = wait ?? Future<void>.delayed;
 
   /// The provisioning last read, or null when the device has none.
   ManagedProvisioning? get current => _current;
@@ -61,8 +77,8 @@ class ManagedSignIn {
     await apply();
   });
 
-  /// Reads the provisioning and applies it if it changed since the last time.
-  /// Returns whether any user was added or removed.
+  /// Reads the provisioning and signs in any users still missing. Returns
+  /// whether any user was added or removed.
   Future<bool> apply() => _inFlight ??= _apply().whenComplete(() {
     _inFlight = null;
   });
@@ -71,65 +87,58 @@ class ManagedSignIn {
     final provisioning = await _read();
     _current = provisioning;
 
-    if (provisioning == null || provisioning.users.isEmpty) {
+    if (provisioning == null || provisioning.userCount == 0) {
       // Withdrawn: whoever it signed in is signed out again.
-      final removed = await _removeManagedUsers(keep: const {});
-      if (provisioning == null) await _store.remove(_appliedKey);
-      return removed;
-    }
-
-    final revision = provisioning.revision;
-    final marker = '${provisioning.source}:$revision';
-    if (revision != null && _store.getString(_appliedKey) == marker) {
-      return false;
+      return _removeManagedUsers();
     }
 
     final address = provisioning.serverUrl;
     if (address == null) {
-      _logger.w('Provisioning has users but no server_url; ignored');
+      _logger.w('Provisioning asks for users but has no server_url; ignored');
       return false;
     }
 
     final server = await _ensureServer(address);
     if (server == null) {
-      // Probably offline. Without the marker it is tried again next launch.
+      // Probably offline. Tried again on the next launch or change.
       _logger.w('Provisioned server $address could not be reached');
       return false;
     }
 
-    final added = <String>{};
-    for (final provisioned in provisioning.users) {
-      final user = await _signIn(server, provisioned);
-      if (user == null) continue;
+    final present = _authStore
+        .getUsers(server.id)
+        .map((u) => _key(server.id, u.id))
+        .toSet();
+    final managed = _managedUsers().intersection(present);
+    var missing = provisioning.userCount - managed
+        .where((k) => k.startsWith('${server.id}/'))
+        .length;
+
+    final added = <String>[];
+    while (missing > 0) {
+      final user = await _signInWithQuickConnect(server);
+      if (user == null) break;
       await _authStore.putUser(user);
-      added.add(_key(server.id, user.id));
+      final key = _key(server.id, user.id);
+      if (managed.add(key)) {
+        added.add(user.id);
+        missing--;
+      } else {
+        // Approved for someone already here: the server has no more distinct
+        // users lined up for this device.
+        break;
+      }
     }
 
-    final previous = _managedUsers();
-    final removed = await _removeManagedUsers(keep: added);
-    await _store.setStringList(_managedUsersKey, added.toList());
+    await _store.setStringList(_managedUsersKey, managed.toList());
 
-    // Open on the requested user, or else on a provisioned one when nobody
-    // has been signed in yet.
-    final defaultId = provisioning.defaultUserId;
-    final opening = defaultId != null && added.contains(_key(server.id, defaultId))
-        ? defaultId
-        : (_authPrefs.savedLastUserId.isEmpty && added.isNotEmpty
-              ? added.first.substring(server.id.length + 1)
-              : null);
-    if (opening != null) {
+    // Open on a provisioned user when nobody has been signed in yet.
+    if (added.isNotEmpty && _authPrefs.savedLastUserId.isEmpty) {
       await _authPrefs.setLastServerId(server.id);
-      await _authPrefs.setLastUserId(opening);
+      await _authPrefs.setLastUserId(added.first);
     }
 
-    // Every user that failed is tried again on the next launch.
-    if (added.length == provisioning.users.length) {
-      await _store.setString(_appliedKey, marker);
-    } else {
-      await _store.remove(_appliedKey);
-    }
-
-    return removed || !added.containsAll(previous) || !previous.containsAll(added);
+    return added.isNotEmpty;
   }
 
   Future<Server?> _ensureServer(String address) async {
@@ -149,57 +158,80 @@ class ManagedSignIn {
     }
   }
 
-  /// Checks [provisioned]'s token with the server and builds the user from
-  /// the answer. A client of its own does the asking, so a session already
-  /// open on the same server keeps its token.
-  Future<PrivateUser?> _signIn(Server server, ProvisionedUser provisioned) async {
+  /// Starts one Quick Connect request and, when the server approves it right
+  /// away, trades it for the user's session. Null when it wasn't approved,
+  /// which leaves the person to sign in the normal way.
+  Future<PrivateUser?> _signInWithQuickConnect(Server server) async {
     final clientKey = '${server.id}#provisioning';
     final client = _clientFactory.getClient(
       serverId: clientKey,
       serverType: server.serverType,
       baseUrl: server.address,
     );
-    client.accessToken = provisioned.accessToken;
-    client.userId = provisioned.userId;
     try {
-      final current = await client.usersApi.getCurrentUser();
-      final id = current.id.trim().isNotEmpty ? current.id : provisioned.userId;
-      if (id.toLowerCase() != provisioned.userId.toLowerCase()) {
-        _logger.w('Provisioned token belongs to another user; skipped');
+      final started = await client.authApi.initiateQuickConnect();
+      final secret = started['Secret'] as String?;
+      if (secret == null || secret.isEmpty) return null;
+
+      var approved = started['Authenticated'] == true;
+      for (var i = 0; !approved && i < _checks; i++) {
+        await _wait(_checkInterval);
+        final state = await client.authApi.checkQuickConnect(secret);
+        approved = state['Authenticated'] == true;
+      }
+      if (!approved) {
+        _logger.i('Quick Connect request was not approved; normal sign-in applies');
         return null;
       }
-      final name = (current.name ?? '').trim();
-      final policy = current.policy;
-      return PrivateUser(
-        id: id,
-        name: name.isNotEmpty ? name : 'Moonfin User',
-        serverId: server.id,
-        accessToken: provisioned.accessToken,
-        lastUsed: DateTime.now(),
-        imageTag: current.primaryImageTag,
-        isAdministrator: policy?.isAdministrator ?? false,
-        canDownload: policy?.enableContentDownloading ?? false,
-        canManageSubtitles: policy?.canFetchRemoteSubtitles ?? false,
-        canManageCollections: policy?.enableCollectionManagement ?? false,
-        canManageLiveTv: policy?.enableLiveTvManagement ?? false,
-      );
+
+      final result = await client.authApi.authenticateWithQuickConnect(secret);
+      return _userFrom(result, server.id);
     } catch (e) {
-      _logger.w('Provisioned user ${provisioned.userId} was refused', error: e);
+      _logger.w('Provisioned Quick Connect sign-in failed', error: e);
       return null;
     } finally {
       _clientFactory.removeClient(clientKey);
     }
   }
 
+  static PrivateUser? _userFrom(Map<String, dynamic> result, String serverId) {
+    final token = result['AccessToken'] as String?;
+    final user = result['User'];
+    final userJson = user is Map ? Map<String, dynamic>.from(user) : null;
+    final id = userJson?['Id']?.toString() ?? result['UserId']?.toString();
+    if (token == null || token.isEmpty || id == null || id.isEmpty) return null;
+    final name = (userJson?['Name'] as String? ?? '').trim();
+    final policyJson = userJson?['Policy'];
+    final policy = policyJson is Map
+        ? UserPolicy.fromJson(Map<String, dynamic>.from(policyJson))
+        : null;
+    final tags = userJson?['ImageTags'];
+    return PrivateUser(
+      id: id,
+      name: name.isNotEmpty ? name : 'Moonfin User',
+      serverId: serverId,
+      accessToken: token,
+      lastUsed: DateTime.now(),
+      imageTag:
+          (userJson?['PrimaryImageTag'] as String?) ??
+          (tags is Map ? tags['Primary'] as String? : null),
+      isAdministrator: policy?.isAdministrator ?? false,
+      canDownload: policy?.enableContentDownloading ?? false,
+      canManageSubtitles: policy?.canFetchRemoteSubtitles ?? false,
+      canManageCollections: policy?.enableCollectionManagement ?? false,
+      canManageLiveTv: policy?.enableLiveTvManagement ?? false,
+    );
+  }
+
   Set<String> _managedUsers() =>
       (_store.getStringList(_managedUsersKey) ?? const <String>[]).toSet();
 
-  /// Signs out every user this class signed in that isn't in [keep].
-  Future<bool> _removeManagedUsers({required Set<String> keep}) async {
-    final stale = _managedUsers().difference(keep);
-    if (stale.isEmpty) return false;
+  /// Signs out every user this class signed in.
+  Future<bool> _removeManagedUsers() async {
+    final managed = _managedUsers();
+    if (managed.isEmpty) return false;
     final session = _session();
-    for (final entry in stale) {
+    for (final entry in managed) {
       final split = entry.indexOf('/');
       if (split <= 0) continue;
       final serverId = entry.substring(0, split);
@@ -210,10 +242,7 @@ class ManagedSignIn {
         await _authStore.removeUser(serverId, userId);
       }
     }
-    await _store.setStringList(
-      _managedUsersKey,
-      _managedUsers().intersection(keep).toList(),
-    );
+    await _store.remove(_managedUsersKey);
     return true;
   }
 
