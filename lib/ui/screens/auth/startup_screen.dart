@@ -108,14 +108,7 @@ class _StartupScreenState extends State<StartupScreen>
       return;
     }
 
-    // A device set up for someone else signs its users in before the usual
-    // restore picks one. Bounded, so an unreachable server can't hold the
-    // splash; whatever didn't apply is tried again next launch.
-    try {
-      await GetIt.instance<ManagedSignIn>()
-          .apply()
-          .timeout(const Duration(seconds: 15));
-    } catch (_) {}
+    await applyManagedSignIn(GetIt.instance<ManagedSignIn>());
     if (!mounted) return;
 
     if (widget.bootstrapActiveSession && session.activeUserId != null) {

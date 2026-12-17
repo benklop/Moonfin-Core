@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Shown to MDM administrators, not in the app. -->
+<resources>
+    <string name="managed_server_url">Server URL</string>
+    <string name="managed_device_id">Device ID</string>
+    <string name="managed_user_count">Users to sign in with Quick Connect</string>
+</resources>

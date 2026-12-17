@@ -13,7 +13,6 @@ import '../../auth/models/user.dart';
 import '../../auth/repositories/server_repository.dart';
 import '../../auth/repositories/session_repository.dart';
 import '../../auth/repositories/user_repository.dart';
-import '../../auth/services/managed_sign_in.dart';
 import '../../auth/services/silo_household.dart';
 import '../../auth/store/authentication_store.dart';
 import '../../data/services/media_server_client_factory.dart';
@@ -497,18 +496,14 @@ class _AccountDialogState extends State<_AccountDialog> {
       focusColor: danger ? _danger : focusColor,
     );
 
-    // A device provisioned for someone else keeps the users it was given.
-    final locked = ManagedSignIn.locked;
     return [
       // Phones add a user from the + at the end of the avatar row.
-      if (!compact && !locked)
-        action(l10n.addUser, _addUser, icon: Icons.person),
-      if (!PlatformDetection.isWeb && !locked)
+      if (!compact) action(l10n.addUser, _addUser, icon: Icons.person),
+      if (!PlatformDetection.isWeb)
         action(l10n.selectServer, _changeServer, icon: Icons.home),
-      if (!locked) action(l10n.signOut, _signOutCurrent),
+      action(l10n.signOut, _signOutCurrent),
       // A lone Silo household is already all signed out by "Sign out".
-      if (!locked &&
-          _accounts.length > 1 + _sessionRepo.activeSiloSiblingCount)
+      if (_accounts.length > 1 + _sessionRepo.activeSiloSiblingCount)
         action(l10n.signOutAllUsers, _signOutAll, danger: true),
       if (showAppActions) ...[
         action(l10n.settings, () async {

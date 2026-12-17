@@ -12,7 +12,6 @@ import '../../../auth/repositories/plex_repository.dart';
 import '../../../auth/repositories/server_repository.dart';
 import '../../../auth/repositories/server_user_repository.dart';
 import '../../../auth/repositories/session_repository.dart';
-import '../../../auth/services/managed_sign_in.dart';
 import '../../../auth/services/silo_household.dart';
 import '../../../auth/store/authentication_preferences.dart';
 import '../../../auth/store/authentication_store.dart';
@@ -426,20 +425,17 @@ class _ServerScreenState extends State<ServerScreen> {
               spacing: 12,
               runSpacing: 12,
               children: [
-                if (!_locked) ...[
-                  _pillButton(
-                    icon: Icons.person,
-                    label: l10n.addUser,
-                    onPressed: () => context.go(
-                      '${Destinations.login}?serverId=${server.id}',
-                    ),
-                  ),
-                  _pillButton(
-                    icon: Icons.home,
-                    label: l10n.selectServer,
-                    onPressed: () => context.go(Destinations.serverSelect),
-                  ),
-                ],
+                _pillButton(
+                  icon: Icons.person,
+                  label: l10n.addUser,
+                  onPressed: () =>
+                      context.go('${Destinations.login}?serverId=${server.id}'),
+                ),
+                _pillButton(
+                  icon: Icons.home,
+                  label: l10n.selectServer,
+                  onPressed: () => context.go(Destinations.serverSelect),
+                ),
               ],
             ),
           ],
@@ -491,11 +487,8 @@ class _ServerScreenState extends State<ServerScreen> {
                         entries: entries,
                         selected: _selected,
                         onSelected: (index) => setState(() => _selected = index),
-                        onAdd: _locked
-                            ? null
-                            : () => context.go(
-                                '${Destinations.login}?serverId=${server.id}',
-                              ),
+                        onAdd: () =>
+                            context.go('${Destinations.login}?serverId=${server.id}'),
                         addLabel: l10n.addUser,
                       ),
                       ..._buildNotices(server),
@@ -598,8 +591,6 @@ class _ServerScreenState extends State<ServerScreen> {
       ],
     ];
   }
-
-  bool get _locked => ManagedSignIn.locked;
 
   Widget _pillButton({
     required IconData icon,
