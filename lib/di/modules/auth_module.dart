@@ -53,7 +53,7 @@ void registerAuthModule() {
     () => AuthRepository(_getIt(), _getIt(), _getIt(), _getIt()),
   );
   _getIt.registerLazySingleton(
-    () => ManagedSignIn(_getIt(), _getIt(), _getIt(), _getIt()),
+    () => ManagedSignIn(_getIt(), _getIt(), _getIt(), _getIt(), _getIt()),
   );
   _getIt.registerLazySingleton(
     () => EmbyConnectRepository(_getIt(), _getIt(), _getIt(), _getIt()),

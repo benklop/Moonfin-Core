@@ -1,4 +1,6 @@
 import 'package:flutter_test/flutter_test.dart';
+import 'package:jellyfin_preference/jellyfin_preference.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 import 'package:server_core/server_core.dart';
 
 import 'package:moonfin/auth/models/login_state.dart';
@@ -8,7 +10,9 @@ import 'package:moonfin/auth/models/user.dart';
 import 'package:moonfin/auth/repositories/auth_repository.dart';
 import 'package:moonfin/auth/repositories/server_repository.dart';
 import 'package:moonfin/auth/services/managed_sign_in.dart';
+import 'package:moonfin/auth/store/authentication_preferences.dart';
 import 'package:moonfin/auth/store/authentication_store.dart';
+import 'package:moonfin/preference/preference_constants.dart';
 import 'package:moonfin/data/services/media_server_client_factory.dart';
 
 final _server = Server(
@@ -115,18 +119,23 @@ void main() {
   late _Servers servers;
   late _Store store;
   late _Auth auth;
+  late PreferenceStore prefs;
 
   Future<void> apply(Map<Object?, Object?>? config) => ManagedSignIn(
     servers,
     store,
     auth,
     _Clients(auth),
+    prefs,
     readConfig: () async => config,
   ).apply();
 
   final config = {'server_url': _server.address, 'user_count': 2};
 
-  setUp(() {
+  setUp(() async {
+    SharedPreferences.setMockInitialValues({});
+    prefs = PreferenceStore();
+    await prefs.init();
     servers = _Servers();
     store = _Store();
     auth = _Auth(store, ['mom', 'dad']);
@@ -159,5 +168,18 @@ void main() {
     await apply({'user_count': 2});
     expect(auth.started, 0);
     expect(servers.known, isEmpty);
+  });
+
+  test('auto_sign_in sets the auto sign-in behaviour', () async {
+    await apply({'auto_sign_in': 'disabled'});
+    expect(
+      prefs.get(AuthenticationPreferences.autoLoginUserBehavior),
+      UserSelectBehavior.disabled,
+    );
+    await apply({'auto_sign_in': 'bogus'});
+    expect(
+      prefs.get(AuthenticationPreferences.autoLoginUserBehavior),
+      UserSelectBehavior.disabled,
+    );
   });
 }

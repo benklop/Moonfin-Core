@@ -1,12 +1,15 @@
 import 'package:flutter/services.dart';
+import 'package:jellyfin_preference/jellyfin_preference.dart';
 import 'package:logger/logger.dart';
 
 import '../../data/services/media_server_client_factory.dart';
+import '../../preference/preference_constants.dart';
 import '../../util/platform_detection.dart';
 import '../../util/server_url.dart';
 import '../models/login_state.dart';
 import '../repositories/auth_repository.dart';
 import '../repositories/server_repository.dart';
+import '../store/authentication_preferences.dart';
 import '../store/authentication_store.dart';
 
 /// Hands-off sign-in for a device an MDM set up for someone else.
@@ -16,18 +19,22 @@ import '../store/authentication_store.dart';
 /// missing, this starts an ordinary Quick Connect request and signs in if the
 /// server approves it straight away, for instance through a grant its admin
 /// armed for this device. Otherwise the usual sign-in, code and all, applies.
+/// It may also set auto sign-in (`auto_sign_in`: `disabled` opens on the user
+/// picker, `last_user` on whoever was last signed in).
 class ManagedSignIn {
   final ServerRepository _servers;
   final AuthenticationStore _store;
   final AuthRepository _auth;
   final MediaServerClientFactory _clients;
+  final PreferenceStore _prefs;
   final Future<Map<Object?, Object?>?> Function() _readConfig;
 
   ManagedSignIn(
     this._servers,
     this._store,
     this._auth,
-    this._clients, {
+    this._clients,
+    this._prefs, {
     Future<Map<Object?, Object?>?> Function()? readConfig,
   }) : _readConfig = readConfig ?? readManagedConfig;
 
@@ -51,6 +58,18 @@ class ManagedSignIn {
 
   Future<void> apply() async {
     final config = await _readConfig();
+    final autoSignIn = switch (config?['auto_sign_in']) {
+      'disabled' => UserSelectBehavior.disabled,
+      'last_user' => UserSelectBehavior.lastUser,
+      _ => null,
+    };
+    if (autoSignIn != null) {
+      await _prefs.set(
+        AuthenticationPreferences.autoLoginUserBehavior,
+        autoSignIn,
+      );
+    }
+
     final url = config?['server_url'];
     final count = config?['user_count'];
     if (url is! String || url.trim().isEmpty || count is! int || count <= 0) {
@@ -61,7 +80,9 @@ class ManagedSignIn {
     final wanted = normalizeServerBaseUrl(url).toLowerCase();
     final server =
         _servers.servers
-            .where((s) => normalizeServerBaseUrl(s.address).toLowerCase() == wanted)
+            .where(
+              (s) => normalizeServerBaseUrl(s.address).toLowerCase() == wanted,
+            )
             .firstOrNull ??
         await _servers.addServer(url.trim());
     if (server == null) return;

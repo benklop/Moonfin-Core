@@ -16,4 +16,10 @@
         android:restrictionType="integer"
         android:defaultValue="0"
         android:title="@string/managed_user_count" />
+    <restriction
+        android:key="auto_sign_in"
+        android:restrictionType="choice"
+        android:entries="@array/managed_auto_sign_in_entries"
+        android:entryValues="@array/managed_auto_sign_in_values"
+        android:title="@string/managed_auto_sign_in" />
 </restrictions>
